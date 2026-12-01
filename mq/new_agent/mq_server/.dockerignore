@@ -1,0 +1,21 @@
+# 빌드 컨텍스트 = mq_server/ (RESTRUCTURE_PLAN_2026-09-21 §1.4)
+#
+# 허용 목록 방식이다. 이 디렉토리에는 v1 자산(docker/image/*.tar 약 600MB,
+# module_repository/backup 실행 바이너리)과 실제 비밀(docker/env/*.env)이 남아 있어서
+# 제외 목록 방식으로는 새 파일이 생길 때마다 샐 수 있다.
+
+# 1) 전부 제외
+*
+
+# 2) 이미지에 들어가는 것만 다시 포함
+!mig_mq_server
+!scripts/entrypoint.sh
+!scripts/healthcheck.py
+
+# 3) 포함한 트리 안에서 다시 제외
+mig_mq_server/tests
+mig_mq_server/requirements-dev.txt
+**/__pycache__
+**/*.pyc
+**/*.pyo
+**/.pytest_cache

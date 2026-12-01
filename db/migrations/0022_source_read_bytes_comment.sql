@@ -1,0 +1,60 @@
+-- rest-api·agent — `nSourceReadBytes` 의 COMMENT 정정: **NULL 의 뜻은 하나가 아니다**. 2026-10-16
+--
+-- migrate-applied-if: SELECT COUNT(*) FROM information_schema.columns
+--   WHERE table_schema = DATABASE() AND table_name = 'migration_command'
+--     AND column_name = 'nSourceReadBytes' AND column_comment LIKE '%progress_source%'
+--
+-- ---------------------------------------------------------------------------
+-- 무엇이 틀렸나 — 0021 이 적어 둔 「0 = 시작했으나 아직 0」
+-- ---------------------------------------------------------------------------
+-- **agent 는 0 을 보내지 않는다.** 보고 본문의 키는 `omitempty` 이고 싣는 조건이
+-- **`> 0`** 이다 (`internal/report/sender.go:362`):
+--
+--     if e.SourceReadBytes > 0 { item["source_read_bytes"] = e.SourceReadBytes }
+--
+-- 그래서 「읽기 시작했는데 아직 0」은 **0 으로 도착하지 않고 키가 아예 없는 것으로**
+-- 도착한다 — 이 칼럼에는 NULL 로 남는다. 이 칸에 0 이 들어오는 경로는 **rest-api 가
+-- 세대 시작에서 스스로 넣는 것** 하나뿐이고(71번 ③ 「start 에서 비운다」), 그 코드는 아직
+-- 없다. 와이어 쪽을 읽고 이 어긋남을 짚었다(2026-10-16).
+--
+-- **참은 agent 코드 하나다 — 이 사실의 사본이 셋이었고 코드만 맞았다.** 틀린 구절의 출처는
+-- rest-api 가 칼럼 규격을 보낼 때 쓴 「0 과 NULL 이 구분돼야 한다」 한 줄이고, 그 말이
+-- **0021 의 COMMENT 와 `api/src/api/migrations.ts` 의 주석 두 군데로 복제**됐다. 둘 다
+-- 고쳤다(rest-api 가 자기 주석을, 루트가 이 파일을). 다음에 갈리면 아래 세 좌표를 읽는다.
+--
+--     internal/report/sender.go:362        싣는 조건  `> 0`
+--     internal/report/event.go:85          와이어 태그 `omitempty`
+--     cmd/mig-agent/main.go:791            전달 게이트 `progress_source`
+--     internal/config/config.go:167        그 기본값   `agent`
+--
+-- ---------------------------------------------------------------------------
+-- NULL 의 세 번째 뜻 — `progress_source`
+-- ---------------------------------------------------------------------------
+-- 0021 은 NULL 을 「b23 이전 번들」로 적었다. 그런데 **b23 이어도 보내지 않는 설정이
+-- 있다**: `agent.conf` 의 `progress_source` 가 `program` 이면 전달 자체가 꺼진다
+-- (`cmd/mig-agent/main.go:791` → `ForwardProgress: cfg.ProgressSource == "agent" || "both"`,
+-- 결정 D-C). 기본값은 `agent` 이므로(`internal/config/config.go:167`) **손대지 않은 기계는
+-- 보낸다.**
+--
+-- 증상은 셋 다 같다 — 숫자가 없다. **갈리는 것은 진단이다.** 화면이 NULL 을 「번들을
+-- 올려라」로 읽으면 실제 원인이 설정일 때 사람을 헛수고시킨다. 그래서 COMMENT 가 NULL 을
+-- **한 가지 뜻으로 단정하지 않도록** 고친다.
+--
+-- 미확인: `10.77.0.53`·`192.168.3.121` 의 실제 `progress_source` 값은 **아무도 읽지
+-- 못했다**(두 기계에 ssh 가 열리지 않는다). 기본값일 것이라는 추정이고 확인이 아니다.
+--
+-- ---------------------------------------------------------------------------
+-- 왜 0021 을 고치지 않고 새 파일인가
+-- ---------------------------------------------------------------------------
+-- 0021 은 **이미 적용됐다.** 파일 글만 고치면 `migrate-applied-if` 가 건너뛰므로 DB 의
+-- COMMENT 는 틀린 채로 남아 **파일과 실제가 갈라진다** — 이 저장소에서 며칠씩 남아 있던
+-- 고장이 바로 그 종류다. 0021 에는 이 파일을 가리키는 한 줄만 넣었다.
+--
+-- `MODIFY COLUMN` 은 **정의 전체를 다시 적어야 하고 빠뜨린 것은 조용히 사라진다**(0020 에
+-- 적어 둔 함정). 그래서 형·NULL 허용·DEFAULT 를 그대로 다시 쓴다. 자리(`AFTER`)는 적지
+-- 않는다 — 적지 않으면 그대로 있고, 적으면 그 순간 표를 재배치한다.
+-- ---------------------------------------------------------------------------
+
+ALTER TABLE `migration_command`
+  MODIFY COLUMN `nSourceReadBytes` BIGINT UNSIGNED NULL DEFAULT NULL
+    COMMENT '원본에서 읽은 누적 바이트(진행률 분자). agent 가 프로그램 프로세스 그룹의 /proc/<pid>/io rchar 를 합산·적립한 값 — read() 가 옮긴 양이라 캐시 히트를 포함하고 입력 측이므로 압축과 무관하다. NULL 은 「숫자가 없다」까지만 뜻하고 이유를 가리지 못한다 — ① b23 이전 번들 ② agent.conf 의 progress_source=program(기본값은 agent) ③ 아직 0 이라 생략됨(와이어가 omitempty, 조건이 >0). 0 은 agent 가 보내지 않는다 — rest-api 가 세대 시작에서 넣을 때만 생긴다. 분모는 server_partition.nPartUsed 합(인벤토리)이고 이 칸에 없다. 상한 없음 — 뒷걸음질은 재실행을 뜻한다';
