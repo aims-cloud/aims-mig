@@ -1,76 +1,88 @@
 # 운영자 안내
 
-`scripts/setup.sh` 가 끝난 뒤 **사람이 채워야 하는 것**들을 순서대로 적는다. 스택은 이미
-떠 있지만 그 상태로는 작업을 받지 못한다.
+`scripts/setup.sh` 가 끝난 뒤에 사람이 채우는 것들이다. 스택은 떠 있지만 그 상태로는 작업을
+받지 못한다.
 
-설치 자체는 `README.md` 의 「빌드 및 실행」에 있다. 포트와 망 요건은 「네트워크 요건」에 있다.
+설치는 `README.md` 의 「빌드 및 실행」, 포트와 망 요건은 「네트워크 요건」에 있다.
 
-| 절 | 무엇 | 없으면 |
-|------|------|--------|
-| 1 | 관리자 토큰 발급 | API 를 부를 수 없다 |
-| 2 | 저장소(NFS) 열기 | 백업 이미지를 쌓을 곳이 없다 |
-| 3 | 저장소 등록하기 | 작업이 저장소를 고를 수 없다 |
-| 4 | 대상 클라우드 자격증명 등록하기 | 대상 VM 을 만들 수 없다 |
-| 5 | 에이전트 등록하기 | 옮길 원본이 목록에 없다 |
-| 6 | 마이그레이션 한 건 걸기 | — |
-| 7 | 막혔을 때 볼 곳 | — |
+| 절 | 내용 | 빠뜨리면 |
+|------|------|------|
+| 1 | 관리자 토큰 | API 를 부를 수 없다 |
+| 2 | 저장소 열기 | 백업 이미지를 쌓을 곳이 없다 |
+| 3 | 저장소 등록 | 작업이 저장소를 고를 수 없다 |
+| 4 | 대상 클라우드 자격증명 | 대상 VM 을 만들 수 없다 |
+| 5 | 에이전트 등록 | 원본이 목록에 없다 |
+| 6 | 작업 걸기 | — |
+| 7 | 문제 찾기 | — |
 
-아래 `<관리 VM>` 은 client VM 이 보는 주소다. `setup.sh` 가 자동으로 찾아 `.env` 의
-`BIND_ADDR` 에 넣은 값이고, `grep BIND_ADDR env/root.env` 로 확인한다.
+`<관리 VM>` 은 client VM 이 보는 주소다. `grep BIND_ADDR env/root.env` 로 확인한다.
 
 ---
 
-## 1. 관리자 토큰 발급
+## 1. 관리자 토큰
 
-rest-api 를 부를 토큰이다. 관리 VM 에서 돌린다.
+관리 VM 에서 발급한다.
 
 ```bash
 cd /project
 scripts/bootstrap_admin_token.sh
 ```
 
-찍힌 `mus_...` 를 `test/token` 에 넣는다. **한 번만 보인다** — DB 에는 해시만 들어간다.
+찍힌 `mus_...` 를 파일에 넣는다. 원문은 한 번만 보인다. DB 에는 해시만 들어간다.
 
 ```bash
 printf %s 'mus_...' > test/token && chmod 600 test/token
 ```
 
-아래 예시의 `$TOKEN` 은 이 값이다.
+아래 예시는 이 값을 쓴다.
 
 ```bash
 TOKEN=$(cat /project/test/token)
 API=http://<관리 VM>:3000/api/v1
 ```
 
-### MQ 키와 다른 것이다
+### 이미 토큰이 있다고 거부될 때
 
-관리 VM 에는 **두 종류의 키**가 있고 쓰임이 다르다. 섞으면 인증 오류가 난다.
+```
+[실패] 살아 있는 admin 토큰이 이미 1개 있다
+```
 
-| 키 | 접두 | 누가 쓰나 |
-|------|------|------|
-| rest-api 토큰 | `mus_` | 사람과 화면(`scripts/control.sh`)이 rest-api 를 부를 때 |
-| MQ API 키 | `mgt_` | rest-api 가 MQ 에 명령을 넣을 때 (`MIG_CMD_API_KEY`) |
-
-`mgt_` 쪽은 `setup.sh` 가 발급해 `env/root.env` 에 이미 넣어 두었다. 꾸러미(`install.sh`)로
-세웠으면 직접 넣어야 한다 — 운영 사이트에서는 자격증명 발급을 사람이 검토하는 편이 맞아
-자동화하지 않았다.
+원문을 갖고 있으면 그것을 쓴다. 잃었으면 새로 만들고 옛 것을 폐기한다.
 
 ```bash
-# install.sh 로 세운 경우에만
+scripts/bootstrap_admin_token.sh --force
+printf %s 'mus_...' > test/token && chmod 600 test/token
+
+curl -sS "$API/tokens" -H "Authorization: Bearer $TOKEN"
+curl -sS -X DELETE "$API/tokens/<옛 id>" -H "Authorization: Bearer $TOKEN"
+```
+
+폐기는 행을 지우지 않고 `revoked_at` 을 박는다. 목록에 `active: false` 로 남는다.
+
+### 토큰이 두 종류다
+
+| 키 | 접두 | 쓰는 곳 |
+|------|------|------|
+| rest-api 토큰 | `mus_` | 사람과 화면이 rest-api 를 부를 때 |
+| MQ API 키 | `mgt_` | rest-api 가 MQ 에 명령을 넣을 때 (`MIG_CMD_API_KEY`) |
+
+`mgt_` 는 `setup.sh` 가 발급해 `env/root.env` 에 넣어 둔다. 꾸러미(`install.sh`)로 세웠으면
+직접 넣는다.
+
+```bash
 docker compose run --rm -T mig-mq-cli create-api-key --role operator --name rest-api
-${EDITOR:-vi} env/root.env     # MIG_CMD_API_KEY= 에 붙인다
+${EDITOR:-vi} env/root.env     # MIG_CMD_API_KEY=
 docker compose up -d api
 ```
 
-비어 있으면 **기동은 된다.** 첫 작업 등록에서 「MQ 서버에 명령을 넣을 수 없다」로 막힌다 —
-쓰는 시점에 검사하기 때문이다.
+비어 있으면 기동은 된다. 첫 작업 등록에서 막힌다.
 
 ---
 
-## 2. 저장소(NFS) 열기
+## 2. 저장소 열기
 
-`prereq.sh` 가 `/srv/mig-repository` 와 nfs 서버를 만들지만 `/etc/exports` 는 건드리지
-않는다. 열어 줄 대역을 알 수 없기 때문이다. 관리 VM 에서 한 줄 넣는다.
+`prereq.sh` 가 `/srv/mig-repository` 와 nfs 서버를 만든다. `/etc/exports` 는 손대지 않는다.
+관리 VM 에서 한 줄 넣는다.
 
 ```bash
 grep -q '/srv/mig-repository' /etc/exports 2>/dev/null \
@@ -80,42 +92,41 @@ sudo exportfs -ra
 sudo exportfs -v
 ```
 
-`<client 대역>` 은 원본 VM 과 프로비저닝될 대상 VM 이 들어가는 대역이다. `setup.sh` 가 끝에
-이 호스트의 넷마스크로 계산한 값을 넣어 찍어 준다.
+`<client 대역>` 은 원본 VM 과 대상 VM 이 들어가는 대역이다. `setup.sh` 가 끝에 이 호스트의
+넷마스크로 계산한 값을 찍어 준다.
 
-| 옵션 | 왜 |
+| 옵션 | 이유 |
 |------|------|
 | `rw` | 대상 VM 이 백업 이미지를 쓴다 |
-| `sync` | 쓰기를 확인하고 응답한다. 느리지만 전원 사고에 안전하다 |
-| `no_subtree_check` | 큰 파일을 오래 쓰는 동안 디렉토리가 바뀌어도 핸들이 깨지지 않는다 |
-| `no_root_squash` | **agent 가 root 로 돈다.** 없으면 root 쓰기가 `nobody` 로 떨어져 권한 오류가 난다 |
+| `sync` | 쓰기를 확인하고 응답한다 |
+| `no_subtree_check` | 큰 파일을 오래 쓰는 동안 핸들이 깨지지 않는다 |
+| `no_root_squash` | agent 가 root 로 돈다. 없으면 root 쓰기가 `nobody` 로 떨어진다 |
 
-**`no_root_squash` 는 권한을 주는 설정이다.** 허용된 대역의 root 가 서버에서도 root 로 쓴다.
-그래서 대역을 좁게 적는다 — `*` 로 열면 안 된다.
+`no_root_squash` 는 허용 대역의 root 에게 서버 root 권한을 준다. 대역을 좁게 적는다.
+`*` 로 열지 않는다.
 
-### 실제로 마운트해 본다
+### 마운트 확인
 
-exports 가 들어간 것과 쓰기가 되는 것은 다른 문제다. **원본 VM 에서** 확인한다.
+원본 VM 에서 한다. exports 가 들어간 것과 쓰기가 되는 것은 다르다.
 
 ```bash
 showmount -e <관리 VM>
 sudo mkdir -p /mnt/t
 sudo mount -t nfs <관리 VM>:/srv/mig-repository /mnt/t
-sudo touch /mnt/t/.probe && ls -l /mnt/t/.probe   # 소유자가 root 여야 한다
+sudo touch /mnt/t/.probe && ls -l /mnt/t/.probe
 sudo rm /mnt/t/.probe && sudo umount /mnt/t
 ```
 
-소유자가 `nobody` 로 나오면 `no_root_squash` 가 빠진 것이다.
+파일 소유자가 `root` 여야 한다. `nobody` 면 `no_root_squash` 가 빠졌다.
 
-원본 VM 에 `nfs-common`(RHEL 계열은 `nfs-utils`)이 있어야 한다. 없으면 `enroll_agent.sh` 가
+원본 VM 에 `nfs-common`(RHEL 계열은 `nfs-utils`)이 필요하다. 없으면 `enroll_agent.sh` 가
 끝에 알려 준다.
 
 ---
 
-## 3. 저장소 등록하기
+## 3. 저장소 등록
 
-`/etc/exports` 는 NFS 를 여는 것이고, 플랫폼이 그 저장소를 쓰려면 **DB 에 등록**해야 한다.
-`operator` 권한이면 된다.
+`/etc/exports` 는 NFS 를 여는 것이다. 플랫폼이 쓰려면 DB 에 등록한다. `operator` 권한.
 
 ```bash
 curl -sS -X POST "$API/repositories" \
@@ -128,45 +139,81 @@ curl -sS -X POST "$API/repositories" \
   }'
 ```
 
-| 칸 | 필수 | 뜻 |
+| 칸 | 필수 | 값 |
 |------|------|------|
-| `type` | ● | `nfs` · `cifs` · `local` 중 하나 |
+| `type` | ● | `nfs` · `cifs` · `local` |
 | `system_name` | ● | 목록에 보일 이름 |
-| `ip` | | 서버 주소. `nfs`·`cifs` 에 쓴다 |
+| `ip` | | 서버 주소 (`nfs`·`cifs`) |
 | `remote_path` | | 서버 쪽 경로 |
-| `remote_user` · `remote_password` · `remote_domain` | | `cifs` 에 쓴다 |
-| `local_path` | | `local` 에 쓴다 |
+| `remote_user` · `remote_password` · `remote_domain` | | `cifs` |
+| `local_path` | | `local` |
 
-등록된 id 를 확인한다. 그 id 가 `test/config.env` 의 `REPO=` 에 넣는 값이다.
+돌려받은 id 가 `config.env` 의 `REPO=` 다.
 
 ```bash
 curl -sS "$API/repositories" -H "Authorization: Bearer $TOKEN"
 ```
 
-형식만 미리 보려면 `POST /repositories/verify` 가 있다. **실제로 마운트해 보지는 않는다** —
-rest-api 에는 그 경로가 없다. 마운트 확인은 2절의 방법으로 한다.
+`POST /repositories/verify` 는 형식만 본다. 마운트는 하지 않는다.
 
 ---
 
-## 4. 대상 클라우드 자격증명 등록하기
+## 4. 대상 클라우드 자격증명
 
-**env 파일이 아니라 DB 로 들어간다.** `env/` 의 `openstack.cloud.yaml`·`openstackrc.sh` 는
-사람이 보는 참고본이고 **코드가 읽지 않는다**(2026-10-17 실측: 참조 0건). 이 창구로 넣어야
-`OPENSTACK_SECRET_KEY` 로 암호화돼 저장된다. `admin` 권한이 필요하다.
+env 파일이 아니라 DB 로 들어간다. `env/openstack.cloud.yaml` 과 `env/openstackrc.sh` 는
+참고본이고 코드가 읽지 않는다. 등록한 값은 `OPENSTACK_SECRET_KEY` 로 암호화된다.
+`admin` 권한.
 
-### 무엇을 받아 와야 하나
+### 받아 올 것
 
-대상 클라우드 관리자에게서 둘 중 하나를 받는다. **openrc 파일을 그대로 넣는 기능은 없다** —
-파서가 없어서 칸을 손으로 옮긴다. 아래 대응 표가 그것이다.
+| 종류 | 권장 |
+|------|------|
+| application credential (id + secret) | ● 범위가 발급 시점에 박힌다. 프로젝트·도메인 칸이 필요 없다 |
+| openrc 파일 (`OS_*`) | 비밀번호가 DB 에 저장된다 |
 
-| 받는 것 | 어떻게 | 권장 |
-|------|------|------|
-| **application credential** | Horizon → Identity → Application Credentials, 또는 `openstack application credential create <이름>` | ● 범위가 발급 시점에 박혀 프로젝트·도메인 칸을 맞출 필요가 없다 |
-| openrc 파일 (`OS_*`) | Horizon → API Access → Download OpenStack RC File | 비밀번호가 그대로 저장된다 |
+openrc 를 그대로 넣는 기능은 없다. 칸을 손으로 옮긴다.
+
+### application credential 발급
+
+openrc 가 선행 조건이다. 로그인한 사용자가 자기 권한의 일부를 떼어 주는 방식이다.
+그 비밀번호는 한 번만 쓰고 DB 에는 들어가지 않는다.
+
+```bash
+apt-get install -y python3-openstackclient    # 없으면
+
+source openrc.sh
+openstack token issue >/dev/null && echo "로그인 OK"
+openstack application credential create zconverter
+```
+
+`id` 와 `secret` 이 나온다. `secret` 은 한 번만 보인다.
+
+로그인 없이 발급만 하면 이렇게 거부된다.
+
+```
+Missing value auth-url required for auth plugin password
+```
+
+CLI 를 계속 쓸 거면 `~/.config/openstack/clouds.yaml` 에 둔다. 권한 `600`.
+
+```yaml
+clouds:
+  zc:
+    auth_type: v3applicationcredential
+    auth:
+      auth_url: http://<keystone>:5000/v3
+      application_credential_id: ...
+      application_credential_secret: ...
+    region_name: RegionOne
+    interface: public
+    identity_api_version: 3
+```
+
+`export OS_CLOUD=zc` 로 쓴다. 우리 API 가 보여 주지 않는 것(서브넷 CIDR 등)을 볼 때 쓴다.
 
 ### openrc ↔ 요청 필드
 
-| openrc | 요청 필드 |
+| openrc | 필드 |
 |---|---|
 | `OS_AUTH_URL` | `auth_url` |
 | `OS_USERNAME` | `username` |
@@ -178,23 +225,20 @@ rest-api 에는 그 경로가 없다. 마운트 확인은 2절의 방법으로 �
 | `OS_PROJECT_DOMAIN_ID` | `project_domain_id` |
 | `OS_REGION_NAME` | `region` |
 | `OS_INTERFACE` | `interface` |
-| `OS_IDENTITY_API_VERSION` | 보내지 않는다 — v3 고정 |
+| `OS_IDENTITY_API_VERSION` | 보내지 않는다. v3 고정 |
 
-`auth_url` 은 **Keystone 주소이고 관리 VM 과 다른 기계다.** 헷갈리기 쉬운 자리다.
+`auth_url` 은 Keystone 주소다. 관리 VM 주소가 아니다.
 
-**`http://` 도 받는다.** 사내 Keystone 이 평문으로만 열린 곳이 있어 일부러 막지 않았다. 대신
-응답에 「비밀번호가 그대로 흐른다」는 경고가 같이 온다 — **그 경고가 오는 것이 정상이다.**
+`http://` 도 받는다. 응답에 「비밀번호가 그대로 흐른다」 경고가 함께 온다. 정상이다.
 
-인증 방식이 둘이고, **한쪽 칸을 다른 쪽에 섞으면 거부된다.**
-
-### application credential (기본값)
+### 등록 — application credential
 
 ```bash
 curl -sS -X POST "$API/cloud-credentials" \
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{
     "display_name": "mdc-openstack",
-    "auth_url": "https://<keystone>:5000/v3",
+    "auth_url": "http://<keystone>:5000/v3",
     "app_credential_id": "...",
     "app_credential_secret": "...",
     "region": "RegionOne",
@@ -202,9 +246,9 @@ curl -sS -X POST "$API/cloud-credentials" \
   }'
 ```
 
-### 비밀번호 방식
+### 등록 — 비밀번호
 
-`auth_type` 을 `v3password` 로 주고, **프로젝트 범위를 반드시 적는다.**
+`auth_type` 을 주고 프로젝트 범위를 적는다.
 
 ```bash
 curl -sS -X POST "$API/cloud-credentials" \
@@ -212,7 +256,7 @@ curl -sS -X POST "$API/cloud-credentials" \
   -d '{
     "display_name": "mdc-openstack",
     "auth_type": "v3password",
-    "auth_url": "https://<keystone>:5000/v3",
+    "auth_url": "http://<keystone>:5000/v3",
     "username": "...",
     "password": "...",
     "project_name": "...",
@@ -222,94 +266,130 @@ curl -sS -X POST "$API/cloud-credentials" \
   }'
 ```
 
-`project_id` 와 `project_name` 이 **둘 다 없으면 거부된다.** 둘 다 없을 때 Keystone 이 범위
-없는 토큰을 주고, 그 토큰으로는 아무 자원도 보이지 않기 때문이다. application credential 은
-발급 시점에 범위가 박히므로 적지 않아도 된다.
+`project_id` 와 `project_name` 이 둘 다 없으면 거부된다. 범위 없는 토큰으로는 자원이 보이지
+않는다. application credential 은 범위가 박혀 있어 적지 않는다.
+
+두 방식의 칸을 섞으면 거부된다.
 
 | 칸 | 필수 | 값 |
 |------|------|------|
 | `auth_url` | ● | Keystone v3 주소 |
 | `auth_type` | | `v3applicationcredential`(기본) · `v3password` |
-| `app_credential_id` · `app_credential_secret` | 방식에 따라 ● | application credential 방식 |
-| `username` · `password` | 방식에 따라 ● | 비밀번호 방식 |
-| `project_id` 또는 `project_name` | 비밀번호 방식에 ● | 범위 |
+| `app_credential_id` · `app_credential_secret` | 방식에 따라 | application credential |
+| `username` · `password` | 방식에 따라 | 비밀번호 |
+| `project_id` 또는 `project_name` | 비밀번호 방식 ● | 범위 |
 | `user_domain_name` · `project_domain_name` · `project_domain_id` | | 도메인 |
 | `display_name` · `region` | | 표시 이름, 리전 |
 | `interface` | | `public` · `internal` · `admin` |
-| `ca_cert` | | PEM 전문. `-----BEGIN CERTIFICATE-----` 가 없으면 거부된다 |
+| `ca_cert` | | PEM 전문 |
 | `insecure` | | `true` 면 인증서 검증을 건너뛴다 |
 | `floating_ip_pool` · `boot_volume_precreate` | | 프로비저닝 동작 |
 
-**`OPENSTACK_SECRET_KEY` 를 잃으면 저장된 자격증명을 되살릴 수 없다.** 다시 넣어야 한다.
-`env/root.env` 를 백업 대상에 둔다.
+`OPENSTACK_SECRET_KEY` 를 잃으면 저장된 자격증명을 되살릴 수 없다. `env/root.env` 를 백업
+대상에 둔다.
 
-### 들어갔는지 확인
+### 등록 직후에는 목록이 비어 있다
+
+자원 목록은 캐시에서 읽는다. 캐시를 채우는 동기화는 두 때에만 돈다.
+
+| 언제 |
+|------|
+| api 기동 60초 뒤 한 번 |
+| 그 뒤 `OPENSTACK_SYNC_INTERVAL_HOURS` 마다 (기본 24시간) |
+
+수동 트리거는 없다. 스택을 띄운 뒤에 자격증명을 넣으면 그 60초가 이미 지나 있다. 등록이
+`201` 인데 목록이 `0개` 면 이 경우다. api 를 다시 띄운다.
 
 ```bash
-curl -sS "$API/cloud-credentials" -H "Authorization: Bearer $TOKEN"
-curl -sS "$API/platforms"         -H "Authorization: Bearer $TOKEN"
+cd /project && docker compose restart api
+sleep 70
+docker compose logs --since=3m api | grep openstack
 ```
 
-자격증명이 없으면 `platforms` 가 `{"items":[]}` 로 온다. 비어 있지 않으면 대상 클라우드가
-보이는 것이고, 거기서 나오는 id 가 `test/config.env` 의 `PLATFORM=` 이다.
+```
+[openstack] 자격증명 1 동기화: 112건 확인, 0건 은퇴, 실패 volume_type
+```
 
-### 어느 이미지·네트워크로 띄울지는 사람이 고른다
+종류가 「건너뜀」으로 나오는 것은 그 OpenStack 의 카탈로그에 해당 엔드포인트가 없다는
+뜻이다. 쓰지 않는 종류면 넘어간다.
 
-자격증명이 들어가면 플랫폼의 자원 목록을 캐시해 둔다. 조회는 종류별로 한다.
+### 자원 고르기
 
 ```bash
-curl -sS "$API/policies/image?platform=<번호>"   -H "Authorization: Bearer $TOKEN"
-curl -sS "$API/policies/network?platform=<번호>" -H "Authorization: Bearer $TOKEN"
+curl -sS "$API/platforms" -H "Authorization: Bearer $TOKEN"
+curl -sS "$API/policies/image?platform=1" -H "Authorization: Bearer $TOKEN"
 ```
 
 종류는 `image` · `flavor` · `network` · `security_group` · `volume_type` ·
 `availability_zone` · `floating_ip_pool` 이다.
 
-**후보가 여럿인 칸은 자동으로 고르지 않는다.** 실측으로 image 8개 · network 2개 ·
-availability_zone 2개였다(security_group 만 1개였다). 어느 이미지로 대상 VM 을 띄울지는
-사람이 정할 일이다.
+후보가 여럿인 칸은 자동으로 고르지 않는다. 아래 셋은 틀리면 조용히 실패한다.
 
-고른 값을 `test/config.env` 에 넣는다. `IMAGE` 는 **이름이 아니라 uuid** 이고 `NETWORK` 는
-**이름**이다 — 종류마다 다르므로 조회 결과의 어느 칸인지 보고 넣는다.
+**IMAGE — 원본의 OS 와 펌웨어가 같은 것.** 이미지 이름에 `bios` / `uefi` 가 붙어 있다.
+펌웨어가 어긋나면 옮긴 디스크로 부팅하지 못한다. 원본에서 확인한다.
 
-`FLAVOR` 는 **비워 두는 것이 기본이다.** 비우면 rest-api 가 원본 스펙(vCPU·메모리)을 담는
-가장 작은 flavor 를 고른다. 그 「가장 작은」 것이 쓸 수 없는 것일 때만 적는다 — 2026-10-18 에
-그것이 GPU flavor 로 잡혀 GPU 자리가 없어 인스턴스가 ACTIVE 가 되지 못한 적이 있다.
+```bash
+grep PRETTY_NAME /etc/os-release
+[ -d /sys/firmware/efi ] && echo UEFI || echo BIOS
+lsblk -bndo SIZE /dev/vda | awk '{printf "%.0fG\n", $1/1024/1024/1024}'
+```
 
-### 꾸러미(`install.sh`)로 세운 경우에는 자동이다
+`IMAGE` 에는 uuid 를 넣는다.
 
-`site.env` 에 `OS_*` 를 적어 두면 `install.sh` 가 자격증명을 등록하고, 플랫폼 번호와 정책
-후보까지 조회해 `test/config.env` 를 채운다. 후보가 여럿인 칸만 비워 두고 **목록을 이름·uuid
-와 함께 찍어 준다.**
+**NETWORK — 관리 VM 에 닿는 대역.** 대상 VM 은 뜬 뒤 관리 VM 의 `3000`·`8000`·`8088` 에
+붙는다. 다른 대역이면 등록이 오지 않는다. 우리 API 는 서브넷 uuid 만 보여 준다.
 
-복제(`setup.sh`)로 세운 경우에는 `site.env` 가 없으므로 이 절을 손으로 한다.
+```bash
+export OS_CLOUD=zc
+openstack server list -f value -c Name -c Networks     # 관리 VM 이 쓰는 네트워크
+openstack subnet list -f value -c Name -c Subnet
+```
+
+`NETWORK` 에는 이름을 넣는다.
+
+**SECURITY_GROUP — uuid 를 쓴다.** `default` 는 프로젝트마다 있어 목록에 여러 개로 나온다.
+이름으로는 가릴 수 없다.
+
+```bash
+export OS_CLOUD=zc
+PROJ=$(openstack token issue -f value -c project_id)
+openstack security group list -f value -c ID -c Name -c Project | grep "$PROJ"
+```
+
+**FLAVOR — 비워 둔다.** 비우면 rest-api 가 원본 스펙을 담는 가장 작은 flavor 를 고른다. 그
+flavor 가 쓸 수 없는 것일 때만 적는다. GPU flavor 가 잡혀 인스턴스가 ACTIVE 가 되지 못한
+사례가 있다.
+
+**AVAILABILITY_ZONE** 은 후보가 하나뿐이면 그것을 넣는다. 보통 `nova`.
+
+### 꾸러미로 세운 경우
+
+`site.env` 에 `OS_*` 를 적으면 `install.sh` 가 자격증명 등록, 플랫폼·정책 조회, `config.env`
+채우기까지 한다. 후보가 여럿인 칸만 비워 두고 목록을 찍어 준다.
+
+복제(`setup.sh`)로 세우면 `site.env` 가 없으므로 이 절을 손으로 한다.
 
 ---
 
-## 5. 에이전트 등록하기
+## 5. 에이전트 등록
 
-**원본 VM 에서** 돌린다. 관리 VM 의 IP 하나만 주면 나머지는 거기서 받아온다 — 번들 주소와
-64자 해시를 손으로 옮기다 틀리는 것이 이 작업에서 가장 흔한 실패였다.
-
-스크립트는 관리 VM 의 저장소 안에 있으니 원본으로 옮긴 뒤 돌린다.
+원본 VM 에서 돌린다. 관리 VM 의 IP 하나만 준다. 번들 주소와 해시는 거기서 받아온다.
 
 ```bash
-# 원본 VM 에서
 scp root@<관리 VM>:/project/deploy/site/enroll_agent.sh /tmp/
 scp root@<관리 VM>:/project/scripts/install_agent.sh    /tmp/
 cd /tmp && chmod +x enroll_agent.sh
 
-./enroll_agent.sh <관리 VM> --check     # 무엇을 할지만 본다
-./enroll_agent.sh <관리 VM>             # 설치하고 등록한다
+./enroll_agent.sh <관리 VM> --check
+./enroll_agent.sh <관리 VM>
 ```
 
-`install_agent.sh` 를 같이 옮기는 것은 `enroll_agent.sh` 가 그것을 같은 디렉토리에서 찾기
-때문이다. 없으면 관리 VM 에서 가져오라고 알려 준다.
+`install_agent.sh` 를 같이 옮기는 것은 `enroll_agent.sh` 가 같은 디렉토리에서 찾기 때문이다.
 
-**등록 토큰은 필요 없다.** rest-api 의 `REPORT_REGISTRATION` 기본값이 `open` 이라 토큰 없는
-첫 등록을 받고, agent 가 받은 VM 토큰을 스스로 저장한다.
+등록 토큰은 필요 없다. `REPORT_REGISTRATION` 기본값이 `open` 이라 토큰 없는 첫 등록을 받고,
+agent 가 받은 VM 토큰을 저장한다.
 
-끝에 `vm_id` 를 찍어 준다. 그 값이 `test/config.env` 의 `SOURCE=` 에 넣는 값이다.
+끝에 `vm_id` 를 찍는다. 그 값이 `config.env` 의 `SOURCE=` 다.
 
 ```
 ✓ 등록 완료 — vm_id = vm-2404791111f4
@@ -317,15 +397,16 @@ cd /tmp && chmod +x enroll_agent.sh
 
 ### 이미 깔려 있을 때
 
-번들의 `install.sh` 는 **기존 `agent.conf` 를 덮어쓰지 않는다.** 그래서 옛 관리 VM 을 보던
-VM 에 다시 깔면 바이너리만 바뀌고 주소는 옛 곳을 계속 가리킨다 — 설치는 성공으로 보이고
-등록은 안 된다. `enroll_agent.sh` 는 설치 뒤 `command_url`·`report_url` 을 직접 확인하고
-맞춘다. 바이너리까지 다시 깔려면 `--force` 를 준다.
+번들의 `install.sh` 는 기존 `agent.conf` 를 덮어쓰지 않는다. 옛 관리 VM 을 보던 VM 에 다시
+깔면 바이너리만 바뀌고 주소는 옛 곳을 가리킨다. 설치는 성공으로 보이고 등록은 안 된다.
+`enroll_agent.sh` 는 설치 뒤 `command_url`·`report_url` 을 확인하고 맞춘다.
 
-다른 관리 VM 으로 옮기는 경우에는 옛 `state/` 를 비켜 둔다. 토큰·vm id·명령 커서가 전부
-거기 있고, 반쯤 남은 상태가 가장 나쁘기 때문이다.
+바이너리까지 다시 깔려면 `--force` 를 준다.
 
-### 목록에서 확인
+다른 관리 VM 으로 옮기는 경우에는 옛 `state/` 를 비켜 둔다. 토큰·vm id·명령 커서가 거기
+있다.
+
+### 목록 확인
 
 ```bash
 curl -sS "$API/servers" -H "Authorization: Bearer $TOKEN"
@@ -333,30 +414,56 @@ curl -sS "$API/servers" -H "Authorization: Bearer $TOKEN"
 
 ---
 
-## 6. 마이그레이션 한 건 걸기
-
-`test/` 안에서 한다.
+## 6. 작업 걸기
 
 ```bash
 cd /project/test
 cp config.env.example config.env
 ```
 
-`config.env` 를 채운다. 어느 값을 어디서 얻는지는 그 파일에 적혀 있다. 위 절들에서 나온
-값들이 여기로 들어간다.
+`config.env` 를 채운다. 앞 절들에서 나온 값이 모인다.
 
-| 칸 | 어디서 |
-|------|------|
-| `API` | `http://<관리 VM>:3000/api/v1` |
-| `TOKEN_FILE` | 1절의 `test/token` |
-| `PLATFORM` | 4절의 `GET /platforms` |
-| `IMAGE` · `NETWORK` | `GET /policies/image?platform=...` · `/policies/network?platform=...` |
-| `SOURCE` | 5절이 찍어 준 `vm_id` |
-| `REPO` | 3절의 `GET /repositories` |
-| `REPO_PATH` | `<관리 VM>:/srv/mig-repository` |
+| 칸 | 값 | 얻는 곳 |
+|------|------|------|
+| `API` | `http://<관리 VM>:3000/api/v1` | — |
+| `TOKEN_FILE` | `token` | 1절 |
+| `PLATFORM` | 번호 | `GET /platforms` |
+| `IMAGE` | uuid | `GET /policies/image?platform=1` |
+| `NETWORK` | 이름 | `openstack server list` |
+| `SECURITY_GROUP` | uuid | `openstack security group list` |
+| `AVAILABILITY_ZONE` | 보통 `nova` | `GET /policies/availability_zone?platform=1` |
+| `FLAVOR` | 비워 둔다 | — |
+| `SOURCE` | `vm_id` | 5절, 또는 `GET /servers` |
+| `REPO` | id | `GET /repositories` |
+| `REPO_TYPE` | `nfs` | 3절 |
+| `REPO_PATH` | `<관리 VM>:/srv/mig-repository` | — |
+| `REPO_MOUNT_PATH` | `/mnt/repository` | 대상 VM 안에서 붙을 자리 |
 
-`FLAVOR` 는 **비워 두는 것이 기본이다.** 비우면 rest-api 가 원본 스펙을 담는 가장 작은
-flavor 를 고른다. 그 「가장 작은」 것이 쓸 수 없는 것일 때만 적는다.
+빈 칸이 `FLAVOR` 하나인지 본다.
+
+```bash
+grep -nE '^[A-Z_]+=$' config.env
+```
+
+### 채운 예
+
+```
+API=http://192.168.3.167:3000/api/v1
+TOKEN_FILE=token
+PLATFORM=1
+IMAGE=81b17675-5738-4cec-a7bf-976477c1599f     # ubuntu24.04_x64_uefi
+NETWORK=external_net                            # 192.168.0.0/22
+SECURITY_GROUP=791909c2-275d-4791-85d2-1623b4a6ef57
+AVAILABILITY_ZONE=nova
+FLAVOR=
+SOURCE=vm-6b7cc329ca58
+REPO=21
+REPO_TYPE=nfs
+REPO_PATH=192.168.3.167:/srv/mig-repository
+REPO_MOUNT_PATH=/mnt/repository
+```
+
+### 실행
 
 ```bash
 ./migrate_full.sh
@@ -366,40 +473,41 @@ flavor 를 고른다. 그 「가장 작은」 것이 쓸 수 없는 것일 때�
 
 ---
 
-## 7. 막혔을 때 볼 곳
+## 7. 문제 찾기
 
 ```bash
 cd /project
-scripts/stack.sh status        # 서비스가 떠 있나
-scripts/stack.sh verify        # 구성요소끼리 닿나 (성공·실패·건너뜀을 센다)
-scripts/control.sh             # 화면
+scripts/stack.sh status
+scripts/stack.sh verify
+scripts/control.sh
 ```
 
-| 증상 | 먼저 볼 곳 |
+| 증상 | 볼 곳 |
 |------|------|
-| 작업 등록이 500 으로 죽는다 | `MIG_CMD_API_KEY` 가 비어 있는지 (1절) |
-| VM 은 생겼는데 등록이 안 온다 | 원본·대상에서 `<관리 VM>:3000` 에 닿는지 |
-| 등록은 됐는데 명령이 안 내려간다 | 같은 곳의 `:8000`. 둘은 다른 서비스다 |
-| cloud-init 이 번들을 못 받는다 | `:8088`. `curl` 로 번들과 `.sha256` 이 받아지는지 |
-| 백업이 저장소 마운트에서 막힌다 | 2절의 마운트 시험. 원본에 `nfs-common` 이 있는지 |
+| 작업 등록이 500 | `MIG_CMD_API_KEY` 가 비어 있는지 (1절) |
+| 자원 목록이 0개 | 동기화를 기다렸는지 (4절) |
+| VM 은 생겼는데 등록이 안 온다 | 대상에서 `<관리 VM>:3000` 에 닿는지 |
+| 등록은 됐는데 명령이 안 내려간다 | 같은 곳의 `:8000` |
+| cloud-init 이 번들을 못 받는다 | `:8088` 과 `.sha256` |
+| 옮긴 VM 이 부팅하지 않는다 | `IMAGE` 의 펌웨어가 원본과 같은지 (4절) |
+| 백업이 저장소 마운트에서 막힌다 | 2절 마운트 확인. 원본에 `nfs-common` 이 있는지 |
 | `tofu init` 이 조용히 실패한다 | `MIG_PROVISION_PLUGIN_DIR` 이 실재하는 미러를 가리키는지 |
-| 작업이 imaging 에서 영영 멈춘다 | 옛 사이트의 `state/inbox.json` 커서가 남았는지 (5절) |
+| 작업이 imaging 에서 멈춘다 | 옛 사이트의 `state/inbox.json` 커서 (5절) |
+| 작업이 「시작됨」에 남고 VM 이 없다 | `MIG_PROVISION_MODE` 가 `docker` 인지 |
 | agent 쪽 | 원본 VM 의 `/opt/mig/agent/logs/agent.log` |
 | 서비스 쪽 | `docker compose logs api` · `logs mig-mq-api` |
-
-프로비저닝이 꺼져 있으면 작업이 「시작됨」으로 남고 VM 은 생기지 않는다. 흔적도 없다.
-`.env` 의 `MIG_PROVISION_MODE` 가 `docker` 인지 본다 — `setup.sh` 는 `docker` 로 넣는다.
 
 ---
 
 ## 되돌리기
 
 ```bash
-sudo deploy/site/uninstall.sh --check              # 무엇을 지울지만 본다
-sudo deploy/site/uninstall.sh                      # 상태만 — 다시 설치할 수 있게
-sudo deploy/site/uninstall.sh --all                # 소스 트리·적재한 이미지까지
+sudo deploy/site/uninstall.sh --check              # 지울 것만 본다
+sudo deploy/site/uninstall.sh                      # 상태만
+sudo deploy/site/uninstall.sh --all                # 소스 트리·적재 이미지까지
 sudo deploy/site/uninstall.sh --all --repository   # 저장소의 백업 이미지까지
 ```
 
-**`--repository` 는 되돌릴 수 없다.** 백업 이미지를 버리면 복구 시험을 다시 돌릴 수 없다.
+`--repository` 는 되돌릴 수 없다. 백업 이미지를 버리면 복구 시험을 다시 돌릴 수 없다.
+
 docker 자체는 지우지 않는다.
