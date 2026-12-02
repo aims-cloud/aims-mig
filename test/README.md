@@ -19,8 +19,8 @@ cd /project/test
 cp config.env.example config.env     # ① 값 틀을 복사한다
 ```
 
-`config.env` 를 열어 값을 채운다. 어떤 값을 어디서 얻는지는 그 파일에 적혀 있고, 자세한
-설명은 「시나리오 — 마이그레이션 전체 흐름」 안내서에 있다.
+`config.env` 를 열어 값을 채운다. 어떤 값을 어디서 얻는지는 그 파일에 적혀 있다. 관리 VM 을
+아직 세우지 않았으면 저장소 최상단 `README.md` 의 「세팅 후 할 일」 절을 먼저 본다.
 
 ```sh
 printf %s '<mus_로 시작하는 키>' > token && chmod 600 token    # ② 키를 넣는다
@@ -237,4 +237,5 @@ cp template/migration.json 내것.json
 | `out/<이름> 이 이미 있습니다` | `--job` 으로 다른 이름을 준다 |
 | `요청이 거부됐습니다 (HTTP 4xx)` | 이유와 설명을 찍어 준다. 본문은 `out/<이름>/request.json` 에 있다 |
 
-더 넓은 안내는 「시나리오 — 마이그레이션 전체 흐름」 안내서에 있다.
+관리 VM 쪽 준비(저장소 열기 · 명령 키 · 자격증명)는 저장소 최상단 `README.md` 의
+「세팅 후 할 일」 절에 있다.

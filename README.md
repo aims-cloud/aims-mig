@@ -197,6 +197,80 @@ scripts/first_run.sh                    # 기동
 들어갔는지 검사하고, 걸리면 꾸러미를 지우고 종료 코드 1 을 돌려준다. `install.sh` 는 컨테이너를
 띄우지 않으며 기동은 `first_run.sh` 가 한다.
 
+## 네트워크 요건
+
+client VM 이 관리 VM 의 세 포트에 닿아야 한다. 셋 다 역할이 다르고, 하나라도 막히면 다른
+방식으로 실패한다.
+
+| 포트 | 누가 → 누구 | 무엇 | 막히면 |
+|------|------------|------|--------|
+| 3000 | client VM → 관리 VM | rest-api. 등록과 진행률 보고 | 프로비저닝한 VM 이 등록을 못 해 작업이 펜딩에 남는다 |
+| 8000 | client VM → 관리 VM | MQ 서버. 명령 long-poll | 등록은 되고 명령이 영영 안 내려간다 |
+| 8088 | 새 VM → 관리 VM | agent 번들 서버 | cloud-init 이 번들을 못 받아 agent 가 안 깔린다 |
+| 2049, 111 | client VM → 관리 VM | NFS 저장소 | 백업 이미지를 쌓을 곳이 없다 |
+| 22 | 운영자 → 관리 VM | 접속 | — |
+
+관리 VM 에서 나가는 쪽도 필요하다. 대상 클라우드의 인증·API 주소(OpenStack 이면 Keystone)와,
+`setup.sh` 를 돌리는 동안 Docker Hub 와 OpenTofu 레지스트리다. 폐쇄망이면 꾸러미로 옮긴다.
+
+`BIND_ADDR` 이 3000 · 8000 · 8088 을 묶을 주소를 정한다. 기본값은 `127.0.0.1` 이고, 그대로
+두면 client VM 에서 보이지 않는다. client VM 이 보는 주소로 적는다. `setup.sh` 는 전역 IPv4 를
+찾아 자동으로 채운다.
+
+DB(3306)와 RabbitMQ 관리 UI(15672)도 같은 주소에만 열린다. client VM 에서 DB 클라이언트로
+붙는 쓰임새는 그대로 되고, 터널이나 공인 NIC 에서는 보이지 않는다.
+
+**Docker 가 연 포트는 호스트 방화벽을 우회한다.** `ufw` 나 `firewalld` 규칙으로는 닫히지
+않으므로, 더 좁히려면 보안 그룹이나 상위 방화벽에서 막는다.
+
+## 세팅 후 할 일
+
+`setup.sh` 가 끝나면 스택은 떠 있지만 **아직 작업을 받을 수 없다.** 아래 셋을 채워야 한다.
+`setup.sh` 는 끝에 같은 목록을 찍어 준다.
+
+**① 저장소(NFS)를 연다.** `prereq.sh` 가 `/srv/mig-repository` 와 nfs 서버를 만들지만
+`/etc/exports` 는 건드리지 않는다 — 열어 줄 대역을 알 수 없기 때문이다. 직접 한 줄 넣는다.
+
+```bash
+echo '/srv/mig-repository  <client 대역>(rw,sync,no_subtree_check,no_root_squash)' | sudo tee -a /etc/exports
+sudo exportfs -ra
+```
+
+**② `MIG_CMD_API_KEY` 를 채운다 — `setup.sh` 로 세웠으면 이미 채워져 있다.** rest-api 가 MQ 에
+명령을 넣을 때 쓰는 operator 키이고, MQ 의 `api_key` 표에 등록된 값이어야 한다. 비어 있으면
+기동은 되고 **첫 작업 등록에서 막힌다** — 쓰는 시점에 검사하기 때문이다.
+
+꾸러미(`install.sh`)로 세웠으면 직접 발급해 넣는다. 운영 사이트에서는 자격증명 발급을 사람이
+검토하는 편이 맞아 자동화하지 않았다.
+
+```bash
+docker compose run --rm -T mig-mq-cli create-api-key --role operator --name rest-api
+${EDITOR:-vi} env/root.env     # MIG_CMD_API_KEY= 에 그 값을 붙인다
+docker compose up -d api
+```
+
+`MIG_SECRET_KEY` 는 `first_run.sh` 가 채우므로 손대지 않는다.
+
+**③ 대상 클라우드 자격증명을 등록한다.** env 파일이 아니라 DB 로 들어간다. 이 창구로 넣어야
+`OPENSTACK_SECRET_KEY` 로 암호화돼 저장된다.
+
+```
+POST /api/v1/cloud-credentials      (admin 권한)
+```
+
+`env/` 의 `openstack.cloud.yaml` · `openstackrc.sh` 는 사람이 보는 참고본이고 코드가 읽지
+않는다. openrc 파서는 아직 없으므로 칸을 직접 채워 보낸다.
+
+화면(`scripts/control.sh`)을 쓰려면 rest-api 용 admin 토큰이 하나 더 필요하다. ②의 MQ 키와
+다른 것이다.
+
+```bash
+scripts/bootstrap_admin_token.sh    # 찍힌 mus_... 를 test/token 에 넣는다 (한 번만 보인다)
+```
+
+끝나면 `scripts/stack.sh verify` 로 확인한다. 마이그레이션 한 건은 「빌드 및 실행」의
+`test/migrate_full.sh` 를 쓴다.
+
 ## 환경 설정
 
 모든 설정은 `.env` 로 주입한다. `.env` 는 `env/root.env` 로 가는 심볼릭 링크다. 기본값은 코드에

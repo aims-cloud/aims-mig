@@ -411,7 +411,7 @@ refresh_ps() {
 check_docker() {
   if ! command -v docker >/dev/null 2>&1; then
     err "docker 명령을 찾을 수 없다"
-    hint "설치 방법은 설치·배포 안내서의 '사전 준비: Docker 설치'"
+    hint "deploy/site/prereq.sh 가 설치한다 (scripts/setup.sh 가 없으면 물어서 대신 부른다)"
     return "$EXIT_USAGE"
   fi
   if ! docker compose version >/dev/null 2>&1; then

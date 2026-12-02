@@ -196,7 +196,8 @@ fi
 [[ -n "${TOKEN:-}" ]] || die "키가 없습니다.
    이렇게 넣으십시오 (셸 기록에 남지 않습니다):
      printf %s '<mus_로 시작하는 키>' > ${TOKEN_FILE:-token} && chmod 600 ${TOKEN_FILE:-token}
-   키를 아직 발급하지 않았으면 전체 흐름 안내서를 보십시오."
+   키를 아직 발급하지 않았으면:  scripts/bootstrap_admin_token.sh
+   (README.md 의 「세팅 후 할 일」 ③)"
 
 SOURCE="${OVERRIDE_SOURCE:-${SOURCE:-}}"
 IMAGE="${OVERRIDE_IMAGE:-${IMAGE:-}}"
@@ -782,7 +783,8 @@ for s in json.load(sys.stdin).get("items",[]):
   build=$(printf %s "$src_ver" | sed -n 's/.*+b\([0-9]\+\).*/\1/p')
   if [[ -n "$build" ]] && (( build < 12 )); then
     warn "원본 agent 가 $src_ver 입니다 — 백업 구간의 상세 로그가 화면에 안 나옵니다.
-       올리려면: 전체 흐름 안내서 참고"
+       올리려면 관리 VM 에서 번들을 다시 만들어 원본에 재설치합니다
+       (scripts/setup.sh --rebuild --from bundle)"
   else
     ok "원본 agent $src_ver"
   fi

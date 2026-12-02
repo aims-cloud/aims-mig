@@ -276,7 +276,7 @@ fr_step_env() {
   if [[ ! -f "$ENV_FILE" ]]; then
     if [[ ! -f "$example" ]]; then
       bad ".env 가 없고 ${example} 도 없다"
-      hint "설치 안내서를 보고 .env 를 직접 만든다"
+      hint "scripts/setup.sh --from env 가 env/root.env.example 로 만든다 (README.md 의 「환경 설정」)"
       return "$EXIT_USAGE"
     fi
     say "${ENV_FILE} 가 없다. ${example} 를 복사할 수 있다 (값은 복사 뒤에 직접 채운다)."
@@ -529,7 +529,7 @@ fr_step_secrets() {
   fr_confirm "${ENV_FILE} 를 수정할까? (수정 전 ${ENV_FILE}.bak 로 백업한다. 중복 MIG_SECRET_KEY 줄이 있으면 마지막 줄만 남기고 주석 처리한다)" || rc=$?
   if (( rc )); then
     bad "MIG_SECRET_KEY 를 채우지 못했다 — compose 명령이 멈춘다"
-    hint "직접 넣으려면: 설치 안내서의 sed 한 줄"
+    hint "직접 넣으려면 env/root.env 의 MIG_SECRET_KEY= 에 위 파일의 값을 붙인다"
     return "$rc"
   fi
   fr_backup_env
@@ -1095,7 +1095,7 @@ fr_step_finish() {
     return "$rc"
   fi
   ok "stack.sh verify 통과"
-  fr_next "이제부터는 scripts/stack.sh up / verify 를 쓴다. 체크리스트는 설치 안내서 참고"
+  fr_next "이제부터는 scripts/stack.sh up / verify 를 쓴다. 남은 준비는 README.md 의 「세팅 후 할 일」"
   return 0
 }
 

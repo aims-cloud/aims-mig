@@ -444,12 +444,124 @@ run_args=()
 [ "$assume_yes" -eq 1 ] && run_args+=(--yes)
 "$ROOT/scripts/first_run.sh" ${run_args+"${run_args[@]}"} \
   || fail "first_run.sh 실패 — 고친 뒤 scripts/first_run.sh --from <단계> 로 이어서 돌리십시오"
+
+# ── MIG_CMD_API_KEY — 비워 둔 칸을 여기서 채운다 ──────────────────────────
+#
+# rest-api 가 MQ 에 명령을 넣을 때 쓰는 operator 키다. **비어 있으면 기동은 된다.**
+# `api/src/config.ts` 의 `requireCmdApiKey()` 가 발행 시점에 막으므로, `first_run.sh` 와
+# `stack.sh verify` 를 다 통과한 뒤 **첫 작업 등록에서** 죽는다(2026-12-02 실측:
+# first_run 30/0 · verify 14/0 인 스택이 이 칸만 비어 있었다). `MIG_PROVISION_MODE` 가
+# `disabled` 로 남던 것과 같은 모양의 구멍이라 같은 자리에서 닫는다.
+#
+# **`install.sh` 는 이것을 자동화하지 않는다 — 일부러다.** 그쪽은 운영 사이트에 깔는
+# 경로라 자격증명 발급은 사람이 검토하는 편이 맞다. 여기는 clone·시연 경로다.
+#
+# cli 는 키 원문을 **stdout 으로 한 번만** 찍고 id·hint 는 stderr 로 보낸다. 그래서
+# stdout 만 받으면 파싱할 것이 없다. `--bootstrap` 은 주지 않는다 — 그것은 「표에 키가
+# 하나도 없을 때만」이라 이미 admin 키가 있는 이 시점에는 종료코드 3 으로 거부된다.
+CMD_KEY_NAME=rest-api
+cur_key=$(grep -m1 '^MIG_CMD_API_KEY=' "$ROOT/env/root.env" 2>/dev/null | cut -d= -f2- || true)
+if [ -n "$cur_key" ] && [ "$rebuild" -eq 0 ]; then
+  skip "MIG_CMD_API_KEY 는 이미 채워져 있어 그대로 둡니다 (${cur_key:0:10}…)"
+else
+  say "MIG_CMD_API_KEY 발급 — operator 키, name=${CMD_KEY_NAME}"
+  if ! new_key=$( cd "$ROOT" && docker compose run --rm -T mig-mq-cli \
+                    create-api-key --role operator --name "$CMD_KEY_NAME" 2>/dev/null ); then
+    rc=$?
+    [ "$rc" -eq 3 ] \
+      && fail "create-api-key 가 거부했습니다 (종료 3 — 보통 이름 중복). 이미 '${CMD_KEY_NAME}' 키가
+     있으면 그 값을 env/root.env 의 MIG_CMD_API_KEY= 에 붙이거나, 다른 이름으로 받으십시오:
+       cd $ROOT && docker compose run --rm -T mig-mq-cli create-api-key --role operator --name <다른이름>"
+    fail "create-api-key 실패 (종료코드 ${rc}) — docker compose logs mig-mq-api 를 보십시오"
+  fi
+  new_key=$(printf '%s' "$new_key" | tr -d ' \r\n')
+  # `mgt_` + 43자. 형식이 어긋나면 쓰지 않는다 — 틀린 값을 넣으면 인증 오류로 바뀔 뿐이다.
+  case "$new_key" in mgt_??????????????????????????????????????????? ) ;;
+    *) fail "발급된 키 형식이 예상과 다릅니다 (mgt_ + 43자가 아님) — 쓰지 않았습니다" ;;
+  esac
+
+  # **`env/root.env` 를 직접 고친다.** `.env` 는 그 파일로 가는 링크이므로 `.env` 에
+  # `sed -i` 를 걸면 링크가 일반 파일로 바뀌어 값이 갈라진다(CLAUDE.md 6절).
+  # 키는 **stdin 으로** 넘긴다 — argv 나 환경변수에 두면 `ps` · `/proc` 에 비친다.
+  # 그래서 heredoc 대신 `python3 -c` 를 쓴다(heredoc 이 stdin 을 차지한다).
+  printf '%s' "$new_key" | python3 -c '
+import re, sys
+key = sys.stdin.read().strip()
+path = sys.argv[1]
+src = open(path, encoding="utf-8").read()
+out, n = re.subn(r"(?m)^MIG_CMD_API_KEY=.*$", lambda _m: "MIG_CMD_API_KEY=" + key, src)
+if n == 0:
+    out, n = src.rstrip("\n") + "\nMIG_CMD_API_KEY=" + key + "\n", 1
+if n != 1:
+    sys.exit("MIG_CMD_API_KEY 줄이 %d개입니다 — 손으로 정리하십시오" % n)
+open(path, "w", encoding="utf-8").write(out)
+' "$ROOT/env/root.env" || fail "env/root.env 에 MIG_CMD_API_KEY 를 쓰지 못했습니다"
+
+  # api 는 이 값을 환경에서 읽으므로 다시 만들어야 한다.
+  ( cd "$ROOT" && docker compose up -d api ) >/dev/null 2>&1 \
+    || fail "api 재기동 실패 — cd $ROOT && docker compose up -d api"
+
+  # **들어갔는지 확인한다.** 쓰고 재기동했는데 컨테이너가 못 보는 경우가 있다
+  # (`.env` 가 링크가 아니게 되어 값이 갈라진 경우 등). 값은 찍지 않고 대조만 한다.
+  api_cid=$( cd "$ROOT" && docker compose ps -q api 2>/dev/null || true )
+  if [ -n "$api_cid" ]; then
+    seen=$(docker inspect "$api_cid" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null \
+      | grep -m1 '^MIG_CMD_API_KEY=' | cut -d= -f2- || true)
+    [ "$seen" = "$new_key" ] \
+      || fail "api 컨테이너가 새 MIG_CMD_API_KEY 를 못 봅니다 — .env 가 env/root.env 링크인지 보십시오"
+  fi
+  ok "MIG_CMD_API_KEY 발급·반영 (${new_key:0:10}…) · api 재기동"
+  unset new_key cur_key seen
+fi
 fi
 
 echo
 if [ "$run_all" -eq 1 ] && want run; then
   ok "끝났습니다. 상태는 scripts/stack.sh status · 점검은 scripts/stack.sh verify"
   say "화면: scripts/control.sh      마이그레이션 한 건: cd test && ./migrate_full.sh"
+
+  # **스택이 떠도 아직 작업을 받지 못한다.** 아래 셋은 사람이 채워야 하고, 둘은
+  # 기동 검증을 통과한 뒤 **첫 작업에서** 막힌다 — 그래서 여기서 찍는다.
+  #   · /etc/exports  : prereq.sh 가 열어 줄 대역을 모르므로 건드리지 않는다
+  #   · MIG_CMD_API_KEY : config.ts 의 requireCmdApiKey() 가 쓰는 시점에 검사한다
+  #   · 자격증명      : env 가 아니라 DB 로 들어간다
+  # `install.sh` 의 「남은 할 일」과 같은 내용이다. 그쪽은 꾸러미 설치 경로이고
+  # 이쪽은 clone 경로인데, **받는 사람이 알아야 하는 것은 같다.**
+  # **대역 계산은 install.sh 와 같은 규칙이다** — 그쪽은 `ipaddress.ip_interface(…).network`
+  # 로 넷마스크를 적용해 `10.0.0.0/24` 꼴을 만든다. 인터페이스 주소를 그대로(`10.0.0.5/24`)
+  # 찍으면 exportfs 가 받기는 해도 읽는 사람이 호스트 하나로 오해한다.
+  repo_cidr=$(ip -4 -o addr show scope global 2>/dev/null \
+    | awk -v ip="$site_ip" '$4 ~ "^"ip"/" {print $4; exit}' \
+    | python3 -c 'import ipaddress,sys
+v=sys.stdin.read().strip()
+print(ipaddress.ip_interface(v).network if v else "")' 2>/dev/null || true)
+  [ -n "$repo_cidr" ] || repo_cidr="<client 대역>"
+  echo
+  echo "── 남은 할 일 ─────────────────────────────────────────────"
+  cat <<NEXT
+  ① 저장소(NFS) 를 엽니다 — prereq.sh 는 /etc/exports 를 건드리지 않습니다
+       echo '/srv/mig-repository  ${repo_cidr}(rw,sync,no_subtree_check,no_root_squash)' \\
+         | sudo tee -a /etc/exports
+       sudo exportfs -ra
+
+     위 대역은 이 호스트의 넷마스크에서 뽑은 것입니다. client VM 이 다른 대역이면 고치십시오.
+
+  ② 대상 클라우드 자격증명을 등록합니다 — **env 가 아니라 DB 로 들어갑니다**
+       POST /api/v1/cloud-credentials   (admin 권한)
+
+     env/ 의 openstack.cloud.yaml · openstackrc.sh 는 사람이 보는 참고본이고 코드가
+     읽지 않습니다. 이 창구로 넣어야 OPENSTACK_SECRET_KEY 로 암호화돼 저장됩니다.
+
+     화면(scripts/control.sh)을 쓰려면 rest-api 용 admin 토큰이 하나 더 필요합니다:
+       scripts/bootstrap_admin_token.sh     # 찍힌 mus_... 를 test/token 에 (한 번만 보입니다)
+
+  ③ 확인
+       scripts/stack.sh verify
+
+  (MIG_CMD_API_KEY · MIG_SECRET_KEY 는 위에서 이미 채웠습니다 — 손대지 마십시오.)
+
+  자세한 것은 README.md 의 「네트워크 요건」·「세팅 후 할 일」 절에 있습니다.
+NEXT
 else
   ok "빌드까지 끝났습니다 (--no-run). 기동은 scripts/first_run.sh"
 fi

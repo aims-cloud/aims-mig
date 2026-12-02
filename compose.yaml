@@ -374,7 +374,7 @@ services:
       RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER}
       RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD}
     ports:
-      - "${RABBITMQ_UI_PORT}:15672" # 관리 UI
+      - "${BIND_ADDR:-127.0.0.1}:${RABBITMQ_UI_PORT}:15672" # 관리 UI
     volumes:
       - rabbitmq-data:/var/lib/rabbitmq
     healthcheck:
@@ -410,7 +410,7 @@ services:
       CDC_DB_USER: ${CDC_DB_USER}
       CDC_DB_PASSWORD: ${CDC_DB_PASSWORD}
     ports:
-      - "${DB_PORT}:3306" # VM 에서 DB 클라이언트로 접속할 때만 필요
+      - "${BIND_ADDR:-127.0.0.1}:${DB_PORT}:3306" # VM 에서 DB 클라이언트로 접속할 때만 필요
     volumes:
       - db-data:/var/lib/mysql
       - ./db/init:/docker-entrypoint-initdb.d:ro # 볼륨이 비어 있을 때(최초 1회)만 실행
