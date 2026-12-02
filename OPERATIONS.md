@@ -151,8 +151,39 @@ rest-api 에는 그 경로가 없다. 마운트 확인은 2절의 방법으로 �
 ## 4. 대상 클라우드 자격증명 등록하기
 
 **env 파일이 아니라 DB 로 들어간다.** `env/` 의 `openstack.cloud.yaml`·`openstackrc.sh` 는
-사람이 보는 참고본이고 코드가 읽지 않는다. 이 창구로 넣어야 `OPENSTACK_SECRET_KEY` 로
-암호화돼 저장된다. `admin` 권한이 필요하다.
+사람이 보는 참고본이고 **코드가 읽지 않는다**(2026-10-17 실측: 참조 0건). 이 창구로 넣어야
+`OPENSTACK_SECRET_KEY` 로 암호화돼 저장된다. `admin` 권한이 필요하다.
+
+### 무엇을 받아 와야 하나
+
+대상 클라우드 관리자에게서 둘 중 하나를 받는다. **openrc 파일을 그대로 넣는 기능은 없다** —
+파서가 없어서 칸을 손으로 옮긴다. 아래 대응 표가 그것이다.
+
+| 받는 것 | 어떻게 | 권장 |
+|------|------|------|
+| **application credential** | Horizon → Identity → Application Credentials, 또는 `openstack application credential create <이름>` | ● 범위가 발급 시점에 박혀 프로젝트·도메인 칸을 맞출 필요가 없다 |
+| openrc 파일 (`OS_*`) | Horizon → API Access → Download OpenStack RC File | 비밀번호가 그대로 저장된다 |
+
+### openrc ↔ 요청 필드
+
+| openrc | 요청 필드 |
+|---|---|
+| `OS_AUTH_URL` | `auth_url` |
+| `OS_USERNAME` | `username` |
+| `OS_PASSWORD` | `password` |
+| `OS_PROJECT_ID` | `project_id` |
+| `OS_PROJECT_NAME` | `project_name` |
+| `OS_USER_DOMAIN_NAME` | `user_domain_name` |
+| `OS_PROJECT_DOMAIN_NAME` | `project_domain_name` |
+| `OS_PROJECT_DOMAIN_ID` | `project_domain_id` |
+| `OS_REGION_NAME` | `region` |
+| `OS_INTERFACE` | `interface` |
+| `OS_IDENTITY_API_VERSION` | 보내지 않는다 — v3 고정 |
+
+`auth_url` 은 **Keystone 주소이고 관리 VM 과 다른 기계다.** 헷갈리기 쉬운 자리다.
+
+**`http://` 도 받는다.** 사내 Keystone 이 평문으로만 열린 곳이 있어 일부러 막지 않았다. 대신
+응답에 「비밀번호가 그대로 흐른다」는 경고가 같이 온다 — **그 경고가 오는 것이 정상이다.**
 
 인증 방식이 둘이고, **한쪽 칸을 다른 쪽에 섞으면 거부된다.**
 
@@ -219,8 +250,39 @@ curl -sS "$API/cloud-credentials" -H "Authorization: Bearer $TOKEN"
 curl -sS "$API/platforms"         -H "Authorization: Bearer $TOKEN"
 ```
 
-`platforms` 가 응답하면 대상 클라우드가 보이는 것이다. 여기서 나오는 id 가
-`test/config.env` 의 `PLATFORM=` 이다.
+자격증명이 없으면 `platforms` 가 `{"items":[]}` 로 온다. 비어 있지 않으면 대상 클라우드가
+보이는 것이고, 거기서 나오는 id 가 `test/config.env` 의 `PLATFORM=` 이다.
+
+### 어느 이미지·네트워크로 띄울지는 사람이 고른다
+
+자격증명이 들어가면 플랫폼의 자원 목록을 캐시해 둔다. 조회는 종류별로 한다.
+
+```bash
+curl -sS "$API/policies/image?platform=<번호>"   -H "Authorization: Bearer $TOKEN"
+curl -sS "$API/policies/network?platform=<번호>" -H "Authorization: Bearer $TOKEN"
+```
+
+종류는 `image` · `flavor` · `network` · `security_group` · `volume_type` ·
+`availability_zone` · `floating_ip_pool` 이다.
+
+**후보가 여럿인 칸은 자동으로 고르지 않는다.** 실측으로 image 8개 · network 2개 ·
+availability_zone 2개였다(security_group 만 1개였다). 어느 이미지로 대상 VM 을 띄울지는
+사람이 정할 일이다.
+
+고른 값을 `test/config.env` 에 넣는다. `IMAGE` 는 **이름이 아니라 uuid** 이고 `NETWORK` 는
+**이름**이다 — 종류마다 다르므로 조회 결과의 어느 칸인지 보고 넣는다.
+
+`FLAVOR` 는 **비워 두는 것이 기본이다.** 비우면 rest-api 가 원본 스펙(vCPU·메모리)을 담는
+가장 작은 flavor 를 고른다. 그 「가장 작은」 것이 쓸 수 없는 것일 때만 적는다 — 2026-10-18 에
+그것이 GPU flavor 로 잡혀 GPU 자리가 없어 인스턴스가 ACTIVE 가 되지 못한 적이 있다.
+
+### 꾸러미(`install.sh`)로 세운 경우에는 자동이다
+
+`site.env` 에 `OS_*` 를 적어 두면 `install.sh` 가 자격증명을 등록하고, 플랫폼 번호와 정책
+후보까지 조회해 `test/config.env` 를 채운다. 후보가 여럿인 칸만 비워 두고 **목록을 이름·uuid
+와 함께 찍어 준다.**
+
+복제(`setup.sh`)로 세운 경우에는 `site.env` 가 없으므로 이 절을 손으로 한다.
 
 ---
 
