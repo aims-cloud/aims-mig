@@ -540,11 +540,21 @@ print(ipaddress.ip_interface(v).network if v else "")' 2>/dev/null || true)
   echo "── 남은 할 일 ─────────────────────────────────────────────"
   cat <<NEXT
   ① 저장소(NFS) 를 엽니다 — prereq.sh 는 /etc/exports 를 건드리지 않습니다
-       echo '/srv/mig-repository  ${repo_cidr}(rw,sync,no_subtree_check,no_root_squash)' \\
-         | sudo tee -a /etc/exports
-       sudo exportfs -ra
+       grep -q /srv/mig-repository /etc/exports 2>/dev/null \\
+         || echo '/srv/mig-repository  ${repo_cidr}(rw,sync,no_subtree_check,no_root_squash)' \\
+            | sudo tee -a /etc/exports
+       sudo exportfs -ra && sudo exportfs -v
 
      위 대역은 이 호스트의 넷마스크에서 뽑은 것입니다. client VM 이 다른 대역이면 고치십시오.
+     no_root_squash 는 agent 가 root 로 돌기 때문에 필요합니다 — 대역을 좁게 두십시오.
+
+     넣은 뒤 **원본 VM 에서 실제로 마운트해 보십시오.** exports 가 들어간 것과 쓰기가
+     되는 것은 다른 문제입니다:
+       showmount -e ${site_ip}
+       mount -t nfs ${site_ip}:/srv/mig-repository /mnt/t && touch /mnt/t/.probe
+
+  ①-2 그 저장소를 등록합니다 — 돌려받는 id 가 test/config.env 의 REPO= 입니다
+       POST /api/v1/repositories    type=nfs, path=${site_ip}:/srv/mig-repository
 
   ② 대상 클라우드 자격증명을 등록합니다 — **env 가 아니라 DB 로 들어갑니다**
        POST /api/v1/cloud-credentials   (admin 권한)

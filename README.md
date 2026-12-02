@@ -230,10 +230,50 @@ DB(3306)와 RabbitMQ 관리 UI(15672)도 같은 주소에만 열린다. client V
 
 **① 저장소(NFS)를 연다.** `prereq.sh` 가 `/srv/mig-repository` 와 nfs 서버를 만들지만
 `/etc/exports` 는 건드리지 않는다 — 열어 줄 대역을 알 수 없기 때문이다. 직접 한 줄 넣는다.
+`setup.sh` 는 끝에 이 호스트의 넷마스크로 계산한 대역을 넣어 찍어 준다.
 
 ```bash
-echo '/srv/mig-repository  <client 대역>(rw,sync,no_subtree_check,no_root_squash)' | sudo tee -a /etc/exports
+grep -q '/srv/mig-repository' /etc/exports 2>/dev/null \
+  || echo '/srv/mig-repository  <client 대역>(rw,sync,no_subtree_check,no_root_squash)' \
+     | sudo tee -a /etc/exports
 sudo exportfs -ra
+sudo exportfs -v          # 들어갔는지 확인
+```
+
+`grep -q` 를 앞에 두는 것은 두 번 돌려도 줄이 겹치지 않게 하려는 것이다.
+
+옵션은 각각 이유가 있다.
+
+| 옵션 | 왜 |
+|------|------|
+| `<client 대역>` | 이 대역에서만 마운트를 받는다. 원본 VM 과 프로비저닝된 대상 VM 이 들어가야 한다 |
+| `rw` | 대상 VM 이 백업 이미지를 **쓴다** |
+| `sync` | 쓰기를 확인하고 응답한다. 느리지만 전원 사고에 안전하다 |
+| `no_subtree_check` | 큰 파일을 오래 쓰는 동안 디렉토리가 바뀌어도 핸들이 깨지지 않는다 |
+| `no_root_squash` | **agent 가 root 로 돈다.** 없으면 root 쓰기가 `nobody` 로 떨어져 권한 오류가 난다 |
+
+**`no_root_squash` 는 권한을 주는 설정이다.** 허용된 대역의 root 가 서버에서도 root 로 쓴다.
+그래서 대역을 좁게 적는다 — `*` 로 열면 안 된다.
+
+넣은 뒤에는 **원본 VM 에서 실제로 마운트해 본다.** exports 가 들어간 것과 쓰기가 되는 것은
+다른 문제다.
+
+```bash
+showmount -e <관리 VM>
+sudo mount -t nfs <관리 VM>:/srv/mig-repository /mnt/t && sudo touch /mnt/t/.probe \
+  && sudo rm /mnt/t/.probe && sudo umount /mnt/t
+```
+
+원본 VM 에 `nfs-common`(RHEL 계열은 `nfs-utils`)이 있어야 한다. 없으면 `enroll_agent.sh` 가
+끝에 알려 준다.
+
+**①-2 저장소를 등록한다.** `/etc/exports` 는 NFS 를 여는 것이고, 그 저장소를 플랫폼이
+쓰려면 DB 에 등록해야 한다. 돌려받는 id 가 `test/config.env` 의 `REPO=` 에 넣는 값이다.
+`REPO_PATH` 는 `<관리 VM>:/srv/mig-repository` 꼴이다.
+
+```
+POST /api/v1/repositories      type=nfs       (admin 권한)
+GET  /api/v1/repositories      등록된 id 확인
 ```
 
 **② `MIG_CMD_API_KEY` 를 채운다 — `setup.sh` 로 세웠으면 이미 채워져 있다.** rest-api 가 MQ 에
