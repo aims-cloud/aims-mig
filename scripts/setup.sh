@@ -4,6 +4,7 @@
 #
 #   scripts/setup.sh                   0~5 단계 전부
 #   scripts/setup.sh --check           아무것도 바꾸지 않고 사전 점검만
+#   scripts/setup.sh --yes             없는 것을 묻지 않고 설치한다 (비대화형)
 #   scripts/setup.sh --no-run          빌드까지만. first_run.sh 는 돌리지 않는다
 #   scripts/setup.sh --ip 10.0.0.5     client VM 이 보는 주소를 직접 준다 (기본 자동 탐지)
 #   scripts/setup.sh --rebuild         이미 있는 산출물도 다시 만든다
@@ -12,6 +13,7 @@
 # ## 단계
 #
 #   0. 사전 점검   docker · docker compose · tar · python3 · docker 데몬 접근
+#                  없으면 prereq.sh 로 설치할지 묻는다 (맨 VM 이면 여기서 걸린다)
 #   1. env         env/root.env.example → env/root.env (비밀 난수 + 주소 파생), .env 링크
 #   2. images      mig-mq-server · tofu-prov   (api·mq 는 5단계의 compose --build 가 만든다)
 #   3. bundle      mig_agent/scripts/build.sh --bundle  →  mig_agent/dist/
@@ -25,6 +27,8 @@
 # 끝난 단계는 건너뛴다(`--rebuild` 로만 다시 만든다).
 #
 # 기동 절차도 여기서 만들지 않는다. `first_run.sh` 가 멱등 9단계를 이미 갖고 있다.
+# docker 설치도 여기서 만들지 않는다. `deploy/site/prereq.sh` 가 이미 한다 —
+# 0단계는 **부를지만 정한다.**
 #
 # ## 인터넷이 필요하다
 #
@@ -53,11 +57,16 @@ ok()   { echo "  ✓ $*"; }
 skip() { echo "  · $*"; }
 head2(){ echo; echo "── $* ──────────────────────────────────────────"; }
 
-site_ip=""; check_only=0; run_all=1; rebuild=0; from=""
+# **원래 인자를 따로 들고 있는다.** 0단계가 docker 그룹을 얻어 자기를 다시 띄울 때
+# 같은 인자로 띄워야 하는데, 아래 while 이 shift 로 전부 먹어 버린다.
+ORIG_ARGS=("$@")
+
+site_ip=""; check_only=0; run_all=1; rebuild=0; from=""; assume_yes=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --ip)      [ $# -ge 2 ] || die "--ip 에 값이 없습니다"; site_ip=$2; shift ;;
     --check)   check_only=1 ;;
+    --yes|-y)  assume_yes=1 ;;
     --no-run)  run_all=0 ;;
     --rebuild) rebuild=1 ;;
     --from)    [ $# -ge 2 ] || die "--from 에 값이 없습니다"; from=$2; shift ;;
@@ -84,12 +93,74 @@ want() {  # 이 단계를 돌려야 하나 (--from 이후인가)
 }
 
 # ── 0. 사전 점검 ──────────────────────────────────────────────────────────
+#
+# **없는 것을 모아서 한 번에 말한다.** 하나씩 die 하면 맨 VM 에서 `--check` 를 돌려도
+# 첫 줄만 보고 끝나서, 무엇이 더 없는지는 설치하고 다시 돌려야 알게 된다(2026-12-01 실측:
+# 새 Ubuntu 24.04 에서 "docker 가 없습니다" 한 줄만 나왔다).
+PREREQ="$ROOT/deploy/site/prereq.sh"
+
+probe_missing() {  # 없는 것만 줄 단위로 찍는다. 다 있으면 아무것도 찍지 않는다
+  local c
+  for c in docker tar python3 sha256sum; do
+    command -v "$c" >/dev/null 2>&1 || echo "$c 없음"
+  done
+  if command -v docker >/dev/null 2>&1; then
+    docker compose version >/dev/null 2>&1 || echo "docker compose (v2 플러그인) 없음"
+  fi
+  # 프로비저닝 컨테이너가 state 를 쓰는 곳. 없으면 한참 뒤 실제 요청에서
+  # `EACCES: mkdir '/var/lib/mig/prov/...'` 로 죽는다 — prereq.sh 가 setgid 로 만든다.
+  [ -d /var/lib/mig/prov ] || echo "/var/lib/mig/prov 없음"
+  return 0
+}
+
 head2 "0. 사전 점검"
-for c in docker tar python3 sha256sum; do
-  command -v "$c" >/dev/null 2>&1 || die "$c 가 없습니다"
-done
-docker compose version >/dev/null 2>&1 || die "docker compose (v2 플러그인) 가 없습니다"
-docker info >/dev/null 2>&1 || die "docker 데몬에 닿지 못합니다 — 데몬이 떠 있고 이 계정이 docker 그룹인지 보십시오"
+
+missing=$(probe_missing)
+if [ -n "$missing" ]; then
+  while IFS= read -r line; do echo "  ✗ $line"; done <<<"$missing"
+  echo
+  if [ "$check_only" -eq 1 ]; then
+    say "deploy/site/prereq.sh 가 이것들을 만듭니다:  sudo $PREREQ"
+    say "점검만 했습니다 (--check). 바꾼 것은 없습니다."
+    exit 1
+  fi
+  [ -f "$PREREQ" ] || die "$PREREQ 가 없습니다 — 저장소가 온전한지 보십시오"
+
+  # **설치는 묻고 한다.** apt 로 패키지를 넣고 /etc/docker 를 만드는 일이라,
+  # 남의 기계에서 말없이 할 일이 아니다. `--yes` 로 묻지 않게 한다.
+  if [ "$assume_yes" -eq 0 ]; then
+    say "deploy/site/prereq.sh 가 설치합니다 — docker · compose 플러그인 · nfs-kernel-server,"
+    say "그리고 /project · /srv/mig-repository · /var/lib/mig/prov. 이미 있는 것은 건너뜁니다."
+    printf '  sudo 로 설치하고 이어서 진행하겠습니까? [y/N] '
+    ans=""; read -r ans || true
+    case "$ans" in
+      y|Y|yes|YES|Yes) ;;
+      *) die "설치하지 않았습니다 — 직접 돌리고 다시 오십시오:  sudo $PREREQ" ;;
+    esac
+  fi
+  say "→ sudo bash $PREREQ"
+  sudo -- bash "$PREREQ" || fail "prereq.sh 가 실패했습니다 — 위 출력을 보십시오"
+  ok "prereq.sh 완료"
+fi
+
+# **설치 직후에는 docker 그룹이 이 셸의 자격에 없다.** prereq.sh 가 `usermod -aG docker` 를
+# 해도 적용은 새 로그인부터이고(그래서 그쪽이 「다시 로그인하십시오」를 찍는다), 여기서 바로
+# `docker info` 를 하면 거부된다. `sg` 로 자기를 다시 띄우면 재로그인 없이 그룹을 얻는다.
+# `SETUP_REEXEC` 는 무한 재실행을 막는다 — 다시 띄워도 안 되면 그때는 진짜 문제다.
+if ! docker info >/dev/null 2>&1; then
+  if [ "${SETUP_REEXEC:-0}" = "1" ]; then
+    fail "docker 데몬에 닿지 못합니다 — 데몬이 떠 있는지 보십시오 (그룹은 이미 얻었습니다)"
+  fi
+  dmem=$(getent group docker 2>/dev/null | cut -d: -f4 || true)
+  if command -v sg >/dev/null 2>&1 && case ",$dmem," in *,"$(id -un)",*) true ;; *) false ;; esac; then
+    ok "docker 그룹을 얻어 다시 시작합니다 (sg docker — 재로그인 없이)"
+    cmd=$(printf '%q' "$SELF/setup.sh")
+    for a in ${ORIG_ARGS+"${ORIG_ARGS[@]}"}; do cmd+=" $(printf '%q' "$a")"; done
+    export SETUP_REEXEC=1
+    exec sg docker -c "$cmd"
+  fi
+  fail "docker 데몬에 닿지 못합니다 — 데몬이 떠 있고 이 계정이 docker 그룹인지 보십시오"
+fi
 ok "docker · docker compose · tar · python3 · sha256sum"
 
 # client VM 이 보는 주소. 자동 탐지는 install.sh 와 같은 기준(전역 IPv4)이다.
@@ -148,17 +219,52 @@ DERIVED = {
     'MIG_PROVISION_REPORT_URL': f'http://{ip}:3000',
 }
 
+# **견본에 주석으로만 있는 칸.** `#MIG_PROVISION_PLUGIN_DIR=/project/...` 로 꺼져 있어서
+# 아래 루프가 건드리지 않고 지나간다. 그대로 두면 compose 가 기본값 `/project/...` 를 쓰는데,
+# 저장소가 `/project` 가 아니면 **없는 경로**다. 이 값은 도커 데몬이 호스트에서 해석하는
+# bind 원본이라, 틀리면 그 자리에 빈 디렉토리가 붙고 `tofu init` 이 조용히 실패한다
+# (`compose.yaml` 이 MIG_PROVISION_STATE_ROOT 에 대해 적어 둔 함정과 같은 원리다).
+# 그래서 **설치 루트에서 파생해 뒤에 덧붙인다** — install.sh 의 EXTRA 와 같은 방식이다.
+#
+# `MIG_TF_PLUGIN_DIR` 과 **다른 변수다.** 그쪽은 first_run.sh 가 읽는 상대경로이고 규칙이
+# 반대다. 한쪽 값을 다른 쪽에 복사하면 조용히 깨진다(견본 주석도 같은 것을 경고한다).
+repo_root = os.path.dirname(os.path.dirname(os.path.abspath(src)))
+EXTRA = {
+    'MIG_PROVISION_PLUGIN_DIR': f'{repo_root}/api/tofu-prov/plugins',
+    # 아래 셋은 **install.sh 의 EXTRA 와 같은 값이다.** 두 생성기는 쌍이므로 같은 칸을
+    # 내보내야 한다. 2026-12-01 실측으로 여기 빠져 있던 것을 찾았다 — 넷 다 견본에서
+    # 주석 처리돼 있어 위 루프가 지나가고, compose 기본값이 쓰이고 있었다.
+    #
+    # `MIG_PROVISION_MODE` — compose 기본값은 `disabled` 다. 그대로 두면 **스택은 뜨지만
+    # VM 을 못 만든다.** 3.170 에서 `first_run.sh` 30/0 과 `stack.sh verify` 14/0 이
+    # 나왔는데도 `MIG_PROVISION_MODE=disabled` 로 돌고 있었다 — 그 둘은 기동과 health 만
+    # 본다. compose.yaml 이 기본값을 `disabled` 로 둔 이유("못 하는데 할 수 있는 척하면
+    # migration 이 '시작됨' 으로 남고 VM 은 영원히 생기지 않는다")가 그대로 일어난다.
+    #
+    # `docker` 로 쓸 수 있는 근거는 compose.yaml 이 적어 둔 전제 셋이 이 순서에서 충족되기
+    # 때문이다 — 4단계가 미러를 풀고 위 PLUGIN_DIR 이 그 실재하는 경로를 가리키며,
+    # state 뿌리는 prereq.sh 가 `1000:10001 2770` setgid 로 만들고, `group_add` 에는
+    # `10001` 이 compose 에 박혀 있다. **4단계보다 앞에서 docker 로 바꾸면 안 된다.**
+    'MIG_PROVISION_MODE': 'docker',
+    # first_run.sh:210 이 읽는 **상대경로**다. 위 PLUGIN_DIR 과 규칙이 반대다.
+    'MIG_TF_PLUGIN_DIR': './api/tofu-prov/plugins',
+    # 비밀이 아니라 열거형이다(`open` | `token`, api/src/config.ts 의 envEnum).
+    # compose 기본값은 빈 값이고, 난수를 넣으면 기동이 깨진다.
+    'MQ_REPORT_AUTH': 'open',
+}
+
 alphabet = string.ascii_letters + string.digits
 rnd = lambda n=32: ''.join(secrets.choice(alphabet) for _ in range(n))
 
 n_rnd = n_drv = 0
-out = []
+seen, out = set(), []
 with open(src, encoding='utf-8') as f:
     for line in f:
         m = re.match(r'^([A-Z_][A-Z0-9_]*)=(.*)$', line.rstrip('\n'))
         if not m:
             out.append(line.rstrip('\n')); continue
         k, v = m.group(1), m.group(2)
+        seen.add(k)
         if k in DERIVED:
             v = DERIVED[k]; n_drv += 1
         elif k in LEAVE_EMPTY:
@@ -169,11 +275,18 @@ with open(src, encoding='utf-8') as f:
             v = rnd(); n_rnd += 1
         out.append(f'{k}={v}')
 
+add = [k for k in EXTRA if k not in seen]
+if add:
+    out.append('')
+    out.append('# setup.sh 가 더한 줄 — 견본에 주석으로만 있어 위 루프가 지나간 것들')
+    for k in add:
+        out.append(f'{k}={EXTRA[k]}')
+
 with open(dst, 'w', encoding='utf-8') as f:
     f.write('\n'.join(out) + '\n')
 os.chmod(dst, 0o600)
 print(f'  ✓ env/root.env 생성 — 난수 {n_rnd}칸, 파생 주소 {n_drv}칸, '
-      f'비워 둔 칸 {sorted(LEAVE_EMPTY)}')
+      f'더한 줄 {len(add)}개, 비워 둔 칸 {sorted(LEAVE_EMPTY)}')
 PY
 fi
 
@@ -323,7 +436,14 @@ fi
 # ── 5. run ────────────────────────────────────────────────────────────────
 if want run && [ "$run_all" -eq 1 ]; then
 head2 "5. run — scripts/first_run.sh"
-"$ROOT/scripts/first_run.sh" || fail "first_run.sh 실패 — 고친 뒤 scripts/first_run.sh --from <단계> 로 이어서 돌리십시오"
+# **`--yes` 를 넘긴다.** first_run.sh 의 `secrets` 단계는 비워 둔 `MIG_SECRET_KEY` 를
+# 생성된 비밀 파일 값으로 채우려고 `.env` 를 고치는데, 그건 확인을 받는 동작이라
+# 비대화형에서는 `--yes` 없이 거부한다(2026-12-01 실측: 그 자리에서 멈췄다).
+# 넘기지 않으면 `--yes` 가 「묻지 말고 진행」이라는 약속을 5단계에서 깨뜨린다.
+run_args=()
+[ "$assume_yes" -eq 1 ] && run_args+=(--yes)
+"$ROOT/scripts/first_run.sh" ${run_args+"${run_args[@]}"} \
+  || fail "first_run.sh 실패 — 고친 뒤 scripts/first_run.sh --from <단계> 로 이어서 돌리십시오"
 fi
 
 echo

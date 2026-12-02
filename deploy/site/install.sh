@@ -380,6 +380,19 @@ EXTRA = {
     'MQ_REPORT_AUTH': 'open',
 }
 
+# **`MIG_PROVISION_PLUGIN_DIR` 은 설치 자리에서 파생한다.** 견본에는 주석으로만 있어
+# (`#MIG_PROVISION_PLUGIN_DIR=/project/...`) 위 루프가 지나가고, 그러면 compose 가 기본값
+# `/project/...` 를 쓴다. `--target` 으로 다른 데 깔면 **없는 경로**가 되는데, 이 값은 도커
+# 데몬이 호스트에서 해석하는 bind 원본이라 그 자리에 빈 디렉토리가 붙고 `tofu init` 이
+# 조용히 실패한다(`MIG_PROVISION_STATE_ROOT` 에 적어 둔 함정과 같은 원리다).
+#
+# **바로 위 `MIG_TF_PLUGIN_DIR` 과 다른 변수다.** 그쪽은 first_run.sh 가 읽는 상대경로이고
+# 규칙이 반대다. 한쪽 값을 다른 쪽에 복사하면 조용히 깨진다.
+#
+# 설치 자리는 새 변수를 넘기지 않고 argv[1](`$TARGET/env/root.env.example`)에서 뽑는다.
+_target = os.path.dirname(os.path.dirname(os.path.abspath(src)))
+EXTRA['MIG_PROVISION_PLUGIN_DIR'] = f'{_target}/api/tofu-prov/plugins'
+
 # **`DOCKER_GID` 는 호스트마다 다르다.** compose 의 기본값은 988 인데,
 # 틀려도 `docker compose up` 은 그대로 성공하고 **컨테이너 안에서 docker 소켓에 닿을 때만**
 # EACCES 로 막힌다 — 프로비저닝이 조용히 죽고 원인을 찾기 어렵다. 그래서 설치할 때 읽어
