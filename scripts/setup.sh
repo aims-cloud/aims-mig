@@ -570,7 +570,8 @@ print(ipaddress.ip_interface(v).network if v else "")' 2>/dev/null || true)
 
   (MIG_CMD_API_KEY · MIG_SECRET_KEY 는 위에서 이미 채웠습니다 — 손대지 마십시오.)
 
-  자세한 것은 README.md 의 「네트워크 요건」·「세팅 후 할 일」 절에 있습니다.
+  각 단계의 명령과 본문, 막혔을 때 볼 곳은 OPERATIONS.md 에 절별로 있습니다.
+  포트와 망 요건은 README.md 의 「네트워크 요건」입니다.
 NEXT
 else
   ok "빌드까지 끝났습니다 (--no-run). 기동은 scripts/first_run.sh"

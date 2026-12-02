@@ -51,7 +51,8 @@ Server 2016 이상만 지원한다. Linux 지원 하한은 CentOS 7 이다.
 ├── scripts/                    # 기동, 점검, 모니터링 도구
 ├── test/                       # 마이그레이션 전 구간 시나리오 스크립트
 ├── env/                        # 환경 파일 (*.env.example 만 추적)
-└── compose.yaml                # 개발용 전체 스택
+├── compose.yaml                # 개발용 전체 스택
+└── OPERATIONS.md               # 세팅 후 사람이 채워야 하는 것들 (절별 절차)
 ```
 
 ## 아키텍처
@@ -225,91 +226,11 @@ DB(3306)와 RabbitMQ 관리 UI(15672)도 같은 주소에만 열린다. client V
 
 ## 세팅 후 할 일
 
-`setup.sh` 가 끝나면 스택은 떠 있지만 **아직 작업을 받을 수 없다.** 아래 셋을 채워야 한다.
-`setup.sh` 는 끝에 같은 목록을 찍어 준다.
+`setup.sh` 가 끝나면 스택은 떠 있지만 **아직 작업을 받을 수 없다.** 관리자 토큰 발급, 저장소
+열기와 등록, 대상 클라우드 자격증명 등록, 원본 VM 에 에이전트 붙이기가 남는다. 절차는
+[`OPERATIONS.md`](OPERATIONS.md) 에 절별로 있다.
 
-**① 저장소(NFS)를 연다.** `prereq.sh` 가 `/srv/mig-repository` 와 nfs 서버를 만들지만
-`/etc/exports` 는 건드리지 않는다 — 열어 줄 대역을 알 수 없기 때문이다. 직접 한 줄 넣는다.
-`setup.sh` 는 끝에 이 호스트의 넷마스크로 계산한 대역을 넣어 찍어 준다.
-
-```bash
-grep -q '/srv/mig-repository' /etc/exports 2>/dev/null \
-  || echo '/srv/mig-repository  <client 대역>(rw,sync,no_subtree_check,no_root_squash)' \
-     | sudo tee -a /etc/exports
-sudo exportfs -ra
-sudo exportfs -v          # 들어갔는지 확인
-```
-
-`grep -q` 를 앞에 두는 것은 두 번 돌려도 줄이 겹치지 않게 하려는 것이다.
-
-옵션은 각각 이유가 있다.
-
-| 옵션 | 왜 |
-|------|------|
-| `<client 대역>` | 이 대역에서만 마운트를 받는다. 원본 VM 과 프로비저닝된 대상 VM 이 들어가야 한다 |
-| `rw` | 대상 VM 이 백업 이미지를 **쓴다** |
-| `sync` | 쓰기를 확인하고 응답한다. 느리지만 전원 사고에 안전하다 |
-| `no_subtree_check` | 큰 파일을 오래 쓰는 동안 디렉토리가 바뀌어도 핸들이 깨지지 않는다 |
-| `no_root_squash` | **agent 가 root 로 돈다.** 없으면 root 쓰기가 `nobody` 로 떨어져 권한 오류가 난다 |
-
-**`no_root_squash` 는 권한을 주는 설정이다.** 허용된 대역의 root 가 서버에서도 root 로 쓴다.
-그래서 대역을 좁게 적는다 — `*` 로 열면 안 된다.
-
-넣은 뒤에는 **원본 VM 에서 실제로 마운트해 본다.** exports 가 들어간 것과 쓰기가 되는 것은
-다른 문제다.
-
-```bash
-showmount -e <관리 VM>
-sudo mount -t nfs <관리 VM>:/srv/mig-repository /mnt/t && sudo touch /mnt/t/.probe \
-  && sudo rm /mnt/t/.probe && sudo umount /mnt/t
-```
-
-원본 VM 에 `nfs-common`(RHEL 계열은 `nfs-utils`)이 있어야 한다. 없으면 `enroll_agent.sh` 가
-끝에 알려 준다.
-
-**①-2 저장소를 등록한다.** `/etc/exports` 는 NFS 를 여는 것이고, 그 저장소를 플랫폼이
-쓰려면 DB 에 등록해야 한다. 돌려받는 id 가 `test/config.env` 의 `REPO=` 에 넣는 값이다.
-`REPO_PATH` 는 `<관리 VM>:/srv/mig-repository` 꼴이다.
-
-```
-POST /api/v1/repositories      type=nfs       (admin 권한)
-GET  /api/v1/repositories      등록된 id 확인
-```
-
-**② `MIG_CMD_API_KEY` 를 채운다 — `setup.sh` 로 세웠으면 이미 채워져 있다.** rest-api 가 MQ 에
-명령을 넣을 때 쓰는 operator 키이고, MQ 의 `api_key` 표에 등록된 값이어야 한다. 비어 있으면
-기동은 되고 **첫 작업 등록에서 막힌다** — 쓰는 시점에 검사하기 때문이다.
-
-꾸러미(`install.sh`)로 세웠으면 직접 발급해 넣는다. 운영 사이트에서는 자격증명 발급을 사람이
-검토하는 편이 맞아 자동화하지 않았다.
-
-```bash
-docker compose run --rm -T mig-mq-cli create-api-key --role operator --name rest-api
-${EDITOR:-vi} env/root.env     # MIG_CMD_API_KEY= 에 그 값을 붙인다
-docker compose up -d api
-```
-
-`MIG_SECRET_KEY` 는 `first_run.sh` 가 채우므로 손대지 않는다.
-
-**③ 대상 클라우드 자격증명을 등록한다.** env 파일이 아니라 DB 로 들어간다. 이 창구로 넣어야
-`OPENSTACK_SECRET_KEY` 로 암호화돼 저장된다.
-
-```
-POST /api/v1/cloud-credentials      (admin 권한)
-```
-
-`env/` 의 `openstack.cloud.yaml` · `openstackrc.sh` 는 사람이 보는 참고본이고 코드가 읽지
-않는다. openrc 파서는 아직 없으므로 칸을 직접 채워 보낸다.
-
-화면(`scripts/control.sh`)을 쓰려면 rest-api 용 admin 토큰이 하나 더 필요하다. ②의 MQ 키와
-다른 것이다.
-
-```bash
-scripts/bootstrap_admin_token.sh    # 찍힌 mus_... 를 test/token 에 넣는다 (한 번만 보인다)
-```
-
-끝나면 `scripts/stack.sh verify` 로 확인한다. 마이그레이션 한 건은 「빌드 및 실행」의
-`test/migrate_full.sh` 를 쓴다.
+`setup.sh` 는 끝에 같은 목록을 요약해 찍어 준다.
 
 ## 환경 설정
 
