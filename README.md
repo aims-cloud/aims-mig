@@ -251,14 +251,3 @@ scripts/first_run.sh                    # 기동
 | `/report/v1/jobs/:commandId/output` | 실행 출력 전문 업로드 |
 | `/report/v1/resources` | 자원, 디스크, 파티션, 네트워크 인벤토리 |
 | `/report/v1/ready` | 재기동 완료 신호 |
-
-## 라이선스
-
-라이선스가 아직 선언되어 있지 않다. `LICENSE` 파일과 `package.json` 의 `license` 필드를 추가해야
-한다.
-
-포함된 제3자 코드는 다음과 같다.
-
-| 경로 | 라이브러리 | 라이선스 |
-|------|-----------|---------|
-| `mq/new_agent/mq_client/third_party/` | RapidJSON (Tencent / Milo Yip) | MIT |
