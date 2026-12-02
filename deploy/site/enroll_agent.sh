@@ -158,10 +158,38 @@ fi
 
 echo
 echo "── 끝 ────────────────────────────────────────────────────"
-echo "  관리 VM 의 서버 목록에 뜨는지 보십시오:"
-echo "       cd /project && scripts/control.sh"
-echo "  안 뜨면 여기 로그부터:"
-echo "       tail -30 $ROOT/logs/agent.log"
-echo
-echo "  백업을 하려면 nfs-common 이 필요합니다 (없으면 저장소 마운트에서 막힙니다):"
-echo "       apt-get install -y nfs-common     # 또: yum install -y nfs-utils"
+
+# **등록됐는지 여기서 확인한다.** 전에는 「관리 VM 의 서버 목록에 뜨는지 보십시오」로
+# 넘기면서 `cd /project && scripts/control.sh` 를 찍었는데, 그것은 **관리 VM 의 명령**이다.
+# 이 스크립트는 원본·대상 VM 에서 도니 그 자리에 `/project` 가 없다 — 칠 수 없는 명령을
+# 안내하고 있었다(2026-12-02 실측). 등록 결과는 agent 가 `state/vm.json` 에 적으므로
+# **이 호스트에서 읽힌다.** 운영자가 다음에 필요한 것이 바로 그 vm id 다.
+vm_id=""
+tries=0
+while [ "$tries" -lt 10 ]; do
+  if [ -s "$ROOT/state/vm.json" ]; then
+    vm_id=$(sed -n 's/.*"vm_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+              "$ROOT/state/vm.json" 2>/dev/null | head -1)
+    if [ -n "$vm_id" ]; then break; fi
+  fi
+  tries=$((tries + 1))
+  sleep 2
+done
+
+if [ -n "$vm_id" ]; then
+  ok "등록 완료 — vm_id = $vm_id"
+  say "관리 VM 의 서버 목록에 이 id 로 뜹니다."
+  say "마이그레이션을 걸 때 test/config.env 의 SOURCE= 에 넣는 값이 이것입니다."
+else
+  say "20초 안에 등록이 확인되지 않았습니다. 로그부터 보십시오:"
+  say "     tail -30 $ROOT/logs/agent.log"
+  say "관리 VM 에 닿는 것은 1절에서 확인했으므로, 보통 agent 쪽입니다."
+fi
+
+# **없을 때만 말한다.** 깔려 있어도 찍어서 두 번 설치하게 만들고 있었다(2026-12-02 실측).
+# 판정은 번들의 install.sh 와 같은 방식이다 — 패키지 이름이 아니라 mount 헬퍼로 본다.
+if ! command -v mount.nfs >/dev/null 2>&1 && ! command -v mount.nfs4 >/dev/null 2>&1; then
+  echo
+  say "저장소가 NFS 면 nfs-common 이 필요합니다 — 지금 이 호스트에는 없습니다:"
+  say "     apt-get install -y nfs-common     # 또: yum install -y nfs-utils"
+fi
