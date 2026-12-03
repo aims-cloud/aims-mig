@@ -48,6 +48,33 @@ export interface Evaluation {
 }
 
 /**
+ * 복구 맥락 — **지문이 안 움직이는 복원본을 알아보기 위한 보조 기준선.**
+ *
+ * `evaluate` 의 본 판정은 "이전 등록과 무엇이 달라졌는가" 다. 그런데 rest-api 가
+ * **디스크에서 받는 값은 `machine_uuid` 하나**이고 그것은 `/etc/machine-id` 라
+ * 이미지에 구워져 복제된다(`findByIdentity` 의 표). 원본과 대상이 같은 골든
+ * 이미지에서 나왔으면 복구로 디스크가 바뀌어도 그 값이 안 바뀌어 **달라진 것이
+ * 하나도 없다.**
+ *
+ * 그래서 **디스크와 함께 움직이는 기준선**을 하나 더 쓴다 — 복원 디스크가 들고 온
+ * 원본의 `vm_id` 다. `vm_id` 는 우리가 발급한 값이라 이미지에 박히지 않고 VM 마다
+ * 고유해서, 원본 디스크 없이는 들고 올 수 없다.
+ *
+ * **`awaiting`·`sourceVmId` 는 rest-api 자기 표에서 읽는다**(`restoreContext`).
+ * `previousVmId` 만 agent 가 보낸 값인데, **판단이 아니라 대조용 값**이다 — agent 는
+ * 자기가 버리는 `vm_id` 를 적어 보내고, 그것이 *이 migration 의 원본*인지는 여기서
+ * 우리 표로 확인한다. 「판정 근거는 agent 의 말이 아니다」(위 머리글)를 지킨다.
+ */
+export interface RestoreHint {
+  /** 이 VM 의 target 이 복구를 마치고 **복원본의 재등록을 기다리는 중**인가. */
+  awaiting: boolean;
+  /** 그 migration 의 원본 `vm_id`. 없으면(`NULL`) 이 보조 기준선은 쓰지 않는다. */
+  sourceVmId: string | null;
+  /** agent 가 버린다고 신고한 `vm_id`. 대조만 한다. */
+  previousVmId?: string;
+}
+
+/**
  * 식별자는 두 등급이다. **어긋남의 무게와 일치의 무게가 다르다.**
  *
  * 1등급(변별력 있음) — `machine_uuid`(디스크의 신원) · `instance_uuid`(클라우드의 신원).
@@ -77,6 +104,45 @@ export async function load(vmId: string): Promise<StoredRow | undefined> {
     [vmId],
   );
   return rows[0];
+}
+
+/**
+ * **이 VM 이 복구 직후의 재등록을 기다리는 target 인가**, 그렇다면 그 migration 의 원본은 누구인가.
+ *
+ * 전부 rest-api 자기 기록이다. 두 조건을 함께 본다:
+ *
+ * | | |
+ * |---|---|
+ * | `sStatus = 'rebooting'` | 복구 완료 보고에 `reboot_expected` 가 붙어 rest-api 가 직접 세운 상태(`report/routes.ts`) |
+ * | `recovery.start` 가 `complete` | 복구 프로그램이 끝났다고 보고했다 |
+ *
+ * **이것이 복구 전 재등록을 구조적으로 걸러 낸다.** `rebooting` 은 복구가 끝난 뒤에만
+ * 세워지므로(실측 2026-12-02 migration 3: 완료 `08:25:12` → 복원본 등록 `08:25:32`),
+ * 그 앞의 재등록은 이 함수가 `awaiting: false` 로 답한다.
+ *
+ * `recoveryKind` 를 **인자로 받는다** — 이 파일에 `config` 를 들이지 않기 위해서다.
+ * 신원 판정은 설정에 의존하지 않는 순수 비교로 남겨 둔다.
+ */
+export async function restoreContext(vmId: string, recoveryKind: string): Promise<RestoreHint> {
+  const [rows] = await pool.query<(RowDataPacket & {
+    sSourceVMID: string | null;
+    nRecoveryDone: number;
+  })[]>(
+    `SELECT m.sSourceVMID,
+            (SELECT COUNT(*) FROM migration_command c
+              WHERE c.nTargetID = t.nID AND c.sKind = ? AND c.sRunStatus = 'complete')
+              AS nRecoveryDone
+       FROM migration_target t
+       JOIN migration m ON m.nID = t.nMigrationID
+      WHERE t.sVMID = ? AND t.sStatus = 'rebooting'
+      ORDER BY t.nID DESC LIMIT 1`,
+    [recoveryKind, vmId],
+  );
+  const row = rows[0];
+  return {
+    awaiting: !!row && Number(row.nRecoveryDone) > 0,
+    sourceVmId: row?.sSourceVMID ?? null,
+  };
 }
 
 /**
@@ -199,7 +265,11 @@ export async function recordAmbiguous(
  * 다시 붙으면 된다). 잘못 받아 주는 것은 되돌릴 수 없다 — 두 VM 이 한 vm_id 를 갖게
  * 되면 먼저 long-poll 한 쪽이 남의 명령을 가져가고 화면에는 정상으로 보인다.
  */
-export function evaluate(stored: StoredRow | undefined, claim: Claim): Evaluation {
+export function evaluate(
+  stored: StoredRow | undefined,
+  claim: Claim,
+  hint?: RestoreHint,
+): Evaluation {
   if (!stored) return { verdict: 'first_seen', accepted: true, diff: [] };
 
   const skipped = new Set(claim.skipped);
@@ -264,6 +334,70 @@ export function evaluate(stored: StoredRow | undefined, claim: Claim): Evaluatio
     const verdict: Verdict =
       inst && !mach ? 'restored' : mach && !inst ? 'disk_clone' : 'token_reuse';
     return { verdict, accepted: false, diff };
+  }
+
+  // ── 달라진 것이 하나도 없는 복원본 ────────────────────────────────────────
+  //
+  // 위 델타 규칙은 **`machine_uuid` 가 바뀌는 것**만 본다. 그런데 그 값은
+  // `/etc/machine-id` 이고 systemd 는 그 파일이 **비어 있을 때만** 새로 만든다 —
+  // 즉 이미지에 값이 박혀 있으면 그 이미지로 찍어 낸 VM 전부가 같은 값을 갖는다
+  // (`findByIdentity` 의 표). 원본과 대상이 그 이미지를 공유하면 복구로 디스크가
+  // 바뀌어도 **값이 원래부터 원본 것**이라 변화가 없다. rest-api 가 디스크에서
+  // 받는 값은 이것뿐이므로, 그때 델타는 아무것도 못 본다.
+  //
+  // 실측 2026-12-02 migration 3 — 원본 `vm-2404791111f4` · 대상 `vm-c53ce44789e3` 의
+  // `machine_uuid` 가 둘 다 `95e942b8ac0905fcc6dacd245afb2e47`(랩 VM 세 대가 한
+  // 이미지에서 복제됐다):
+  //
+  // | 시각 | 일 |
+  // |---|---|
+  // | 08:25:12 | `recovery.start` complete → target `rebooting` |
+  // | 08:25:18 | **복원본이 정상 부팅**(agent active, 데이터 일치) |
+  // | 08:25:32 | 등록 도착. `tDiff: []` → `same` 판정 |
+  // | 08:35:14 | `MIG_REBOOT_WAIT_SEC` 602초 초과로 **실패 처리** |
+  //
+  // agent 쪽은 같은 부팅에서 제대로 알아봤다 — 그쪽 기준선은
+  // `state/identity.json` 이고 **그 파일이 복원 디스크를 타고 함께 온다**
+  // (`instance_uuid` cb2cc951→a02e9e82). rest-api 의 기준선(`vm_identity[대상]`)은
+  // 같은 클라우드 인스턴스의 기록이라 움직이지 않는다. **두 쪽이 다른 기준선을
+  // 쓰는 것이 이 결함의 뿌리다.**
+  //
+  // 그래서 디스크와 함께 움직이는 기준선을 하나 더 본다 — **복원 디스크가 들고 온
+  // 원본의 `vm_id`**. 셋이 다 맞아야 한다:
+  //
+  //   ① 우리가 그 target 에 복구 후 재부팅을 지시해 놓고 기다리는 중이다 (`hint.awaiting`)
+  //   ② 같은 클라우드 인스턴스다 (`instance_uuid` 를 **실제로 비교해서** 같았다)
+  //   ③ 그 디스크가 **이 migration 의 원본** `vm_id` 를 들고 있다
+  //
+  // **②를 뺄 수 없다.** 그것이 "디스크만 바뀌었고 기계는 그대로" 의 증거다. 비교하지
+  // 못했으면 근거가 없다(위 델타 규칙도 같은 조건을 요구한다).
+  //
+  // **③이 복구 실패를 걸러 낸다.** 복원 루트가 뜨지 못해 **옛 루트(복구 환경)가
+  // 되살아나면** 그 디스크의 state 는 대상 자신의 `vm_id` 이므로 ③이 성립하지 않고,
+  // `settleStuckReboots` 의 상한에서 정상 실패한다. 이미지가 같을 때 델타 규칙은
+  // 이 둘을 **원리적으로** 구분할 수 없다 — `machine_uuid` 에 정보가 없기 때문이다.
+  //
+  // **이 분기는 `same` 을 `restored` 로 바꿀 수만 있다.** 위 `changed.size > 0`
+  // 블록이 먼저 return 하므로 `restored`·`disk_clone`·`token_reuse` 판정은 건드리지
+  // 못하고, `compared.has('instance_uuid')` 를 요구하므로 `comparedTier1 >= 1` 이라
+  // 아래 hostname 경로(`weak_conflict`)로도 내려가던 자리가 아니다. 이미지가 다른
+  // 기존 경로(실측 31건)는 코드 경로가 그대로다.
+  //
+  // **유효기간이 있다.** ③은 복원 디스크의 `state/` 가 부팅 때까지 남아 있는 데
+  // 기댄다 — agent 의 1차 방어(부팅 전 purge)가 돌면 그 값이 안 온다. 2026-12-03
+  // 실측으로 1차 방어는 아직 돌지 않는다(복원본에 `state.orphan.<ts>` 가 생겼다 =
+  // 부팅 후 3차 방어가 처리했다. `mig_agent/internal/identity/purge.go` 의
+  // "31 recoveries, zero no_vm_id, 15 days" 와 같은 상태다). **1차 방어를 살리는
+  // 작업과 반드시 함께 다뤄야 한다** — 한계는
+  // `docs/복원본-판정-한계-2026-12-03.md` 에 적어 두었다.
+  if (
+    hint?.awaiting &&
+    hint.sourceVmId &&
+    hint.previousVmId === hint.sourceVmId &&
+    compared.has('instance_uuid') &&
+    !changed.has('instance_uuid')
+  ) {
+    return { verdict: 'restored', accepted: true, diff };
   }
 
   if (comparedTier1 > 0) return { verdict: 'same', accepted: true, diff: [] };

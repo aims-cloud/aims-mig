@@ -299,10 +299,27 @@ if [ -d "$SELF/images" ] && ls "$SELF/images"/*.tar >/dev/null 2>&1; then
     docker load -i "$f" >/dev/null
   done
   ok "$(ls -1 "$SELF/images"/*.tar | wc -l)개 적재"
+  # **적재된 프로비저닝 이미지 태그를 들고 간다.** 아래 env 생성기가
+  # `MIG_PROVISION_IMAGE` 로 적는다 — compose 에 박힌 번호는 꾸러미의 빌드와
+  # 다를 수밖에 없고, 어긋나면 첫 작업이 `No such image` 로 죽는다.
+  LOADED_PROV_IMAGE=$(docker image ls --format '{{.Repository}}:{{.Tag}}' \
+    | grep '^tofu-prov:' | head -1 || true)
+  [ -n "$LOADED_PROV_IMAGE" ] && ok "프로비저닝 이미지: $LOADED_PROV_IMAGE"
 else
   warn "images/ 가 없습니다 — 새 사이트에서 직접 빌드해야 합니다:"
   say "    cd $TARGET/mq/new_agent/mq_server && scripts/build_image.sh"
   say "    cd $TARGET/api/tofu-prov        && scripts/build_image.sh"
+fi
+
+# **provider 미러를 컨테이너가 읽을 수 있게 만든다.** tofu-prov 는 `mig` 사용자로 돌고
+# 이 디렉토리를 bind mount 로 받는다. 꾸러미를 푼 권한이나 umask 에 따라 0700 이 되면
+# 컨테이너가 들어가지 못해 preflight 가 거절한다 —
+#   `cannot read the provider mirror … (PermissionError)` → 종료 2
+# 기동 검증은 통과하고 **첫 마이그레이션에서** 죽으므로 설치할 때 맞춰 둔다(2026-12-02 실측).
+PLUGDIR="$TARGET/api/tofu-prov/plugins"
+if [ -d "$PLUGDIR" ]; then
+  chmod -R a+rX "$PLUGDIR"
+  ok "provider 미러 권한 $(stat -c %a "$PLUGDIR") ($PLUGDIR)"
 fi
 
 echo
@@ -325,6 +342,7 @@ else
   [ -f "$TARGET/env/root.env.example" ] || die "env/root.env.example 이 없습니다"
   # 밖에서 주면 그것을 쓴다 — 다른 호스트의 GID 를 흉내 내 시험할 수 있어야 한다.
   HOST_DOCKER_GID=${HOST_DOCKER_GID:-$(getent group docker | cut -d: -f3)} \
+  LOADED_PROV_IMAGE=${LOADED_PROV_IMAGE:-} \
   python3 - "$TARGET/env/root.env.example" "$RESOLVED" "$TARGET/env/root.env" <<'PY'
 import os, re, secrets, string, sys
 src, site_path, dst = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -392,6 +410,18 @@ EXTRA = {
 # 설치 자리는 새 변수를 넘기지 않고 argv[1](`$TARGET/env/root.env.example`)에서 뽑는다.
 _target = os.path.dirname(os.path.dirname(os.path.abspath(src)))
 EXTRA['MIG_PROVISION_PLUGIN_DIR'] = f'{_target}/api/tofu-prov/plugins'
+
+# **프로비저닝 이미지 태그.** rest-api 가 요청 1건당 이 이미지로 컨테이너를 띄운다.
+# 적지 않으면 compose 에 박힌 번호가 쓰이는데, 그 번호는 꾸러미의 빌드와 다를 수밖에 없다
+# (compose 는 BUILD 를 읽지 못한다). 어긋나면 첫 작업이 `No such image` 로 죽고,
+# 기동 검증은 통과한다(2026-12-02 실측).
+#
+# **3단계가 이미 이미지를 적재했으므로 추측하지 않고 적재된 태그를 읽는다.** 꾸러미에
+# 무엇이 들어 있었는지가 근거다. 못 읽으면 적지 않는다 — 그때는 compose 기본값이
+# 거부하며 멈추므로, 틀린 값을 적어 두는 것보다 낫다.
+_img = os.environ.get('LOADED_PROV_IMAGE', '').strip()
+if _img:
+    EXTRA['MIG_PROVISION_IMAGE'] = _img
 
 # **`DOCKER_GID` 는 호스트마다 다르다.** compose 의 기본값은 988 인데,
 # 틀려도 `docker compose up` 은 그대로 성공하고 **컨테이너 안에서 docker 소켓에 닿을 때만**
@@ -824,10 +854,21 @@ PYOS
   chmod 600 "$KEYS" 2>/dev/null || true
   echo "  발급된 키는 $KEYS 에 있습니다 (0600). 안전한 곳으로 옮기고 지우십시오."
   echo
-  echo "  **남은 수작업은 하나입니다 — OpenStack 자격증명.**"
-  echo "  비밀번호가 필요해서 자동으로 못 합니다. env 가 아니라 DB 로 들어갑니다:"
+  # **「하나」가 아니었다**(2026-12-03 정정). 자격증명 말고 에이전트 등록이 남는다 —
+  # 그것 없이는 `test/config.env` 의 `SOURCE=` 를 채울 수 없어 작업을 걸 수 없다.
+  # 자동화 경로에서도 원본 VM 은 **다른 기계**라 이 스크립트가 손댈 수 없다.
+  echo "  **남은 수작업은 둘입니다.**"
+  echo
+  echo "  (1) OpenStack 자격증명 — 비밀번호가 필요해서 자동으로 못 합니다."
+  echo "      env 가 아니라 DB 로 들어갑니다:"
   echo "       POST /api/v1/cloud-credentials   (admin 권한, 위 mus_ 토큰)"
-  echo "  보내는 칸과 openrc 의 대응:  $TARGET/docs/deploy/site/README.md 6절"
+  echo "      보내는 칸과 openrc 의 대응:  $TARGET/docs/deploy/site/README.md 6절"
+  echo
+  echo "  (2) 원본·대상이 될 VM 에 agent 붙이기 — **그 VM 에서** 돌립니다:"
+  echo "       sudo ./enroll_agent.sh <이 관리 VM 의 IP>"
+  echo "      찍히는 vm_id 가 test/config.env 의 SOURCE= 에 넣는 값입니다."
+  echo "      관리 VM 을 다시 깐 경우에는 --reset-state 를 붙이십시오 — 빠뜨리면 등록이"
+  echo "      성공으로 보이고 작업이 imaging 에서 멈춥니다(오류가 안 납니다)."
   echo
   echo "  TUI:  cd $TARGET && scripts/control.sh"
   echo "  되돌리기:  sudo ./uninstall.sh --check   (무엇이 지워지는지 먼저 봅니다)"
@@ -877,7 +918,19 @@ cat <<NEXT
      test/config.env 의 빈 칸(이미지·네트워크·원본·저장소)은 그 화면이나 API 로
      값을 확인해 채웁니다 — 주소 두 칸은 이미 채워져 있습니다.
 
-  ⑥ 검증
+  ⑥ 원본·대상이 될 VM 에 agent 를 붙입니다 — **관리 VM 의 IP 하나만 주면 됩니다**
+     그 VM 에서(이 호스트가 아닙니다). enroll_agent.sh 와 install_agent.sh 를 가져가
+     돌립니다:
+
+       sudo ./enroll_agent.sh <이 관리 VM 의 IP>
+
+     찍히는 vm_id 가 test/config.env 의 SOURCE= 에 넣는 값입니다.
+
+     **관리 VM 을 다시 깐 경우에는 --reset-state 를 붙이십시오.** 주소가 그대로면
+     agent 가 옛 vm id 와 명령 커서를 계속 들고 있는데, 새 DB 는 그 id 를 모릅니다 —
+     빠뜨리면 등록은 성공으로 보이고 작업이 imaging 에서 멈춥니다(오류가 안 납니다).
+
+  ⑦ 검증
        cd $TARGET && scripts/stack.sh verify
 
   절차 전체와 막혔을 때 볼 곳:  $TARGET/docs/deploy/site/README.md

@@ -244,7 +244,17 @@ reportRoutes.post(
       vmId = found?.vmId ?? (await allocate());
     }
 
-    const verdict = identity.evaluate(await identity.load(vmId), claim);
+    const previousVmId = requireString(body, 'previous_vm_id', { max: 128, optional: true });
+
+    // **복구 맥락을 함께 넘긴다** — 지문만으로는 복원본을 못 알아보는 경우가 있다
+    // (`identity.RestoreHint` 주석: 원본과 대상이 같은 골든 이미지에서 나오면
+    // `machine_uuid` 가 안 바뀐다). `awaiting`·`sourceVmId` 는 우리 표에서 읽고,
+    // agent 가 보낸 `previous_vm_id` 는 **그 둘과 대조하는 데만** 쓴다.
+    const hint = {
+      ...(await identity.restoreContext(vmId, config.cmdApi.recoveryKind)),
+      previousVmId,
+    };
+    const verdict = identity.evaluate(await identity.load(vmId), claim, hint);
 
     // 거절한 경우에도 기록한다 — 없으면 "왜 그 VM 이 못 붙는가" 를 알 수 없다.
     await identity.record(vmId, verdict, {
@@ -253,7 +263,7 @@ reportRoutes.post(
       // 나중에 이력만 보고도 그 등록이 어떤 시대의 것인지 알 수 있어야 한다.
       tokenKind: token?.sKind ?? 'none',
       tokenId: token?.nID ?? null,
-      previousVmId: requireString(body, 'previous_vm_id', { max: 128, optional: true }),
+      previousVmId,
       mismatch,
       claim,
     });

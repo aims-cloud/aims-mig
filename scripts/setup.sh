@@ -253,6 +253,26 @@ EXTRA = {
     'MQ_REPORT_AUTH': 'open',
 }
 
+# **프로비저닝 이미지 태그.** rest-api 가 요청 1건당 이 이미지로 컨테이너를 띄운다.
+# 적지 않으면 compose 에 박힌 번호가 쓰이는데, 그 번호는 `BUILD` 가 올라갈 때마다 낡는다
+# (2026-12-02 실측: 빌드는 b17, compose 기본값은 b16 → 첫 작업이
+# `No such image: tofu-prov:2.0.0-b16` 으로 죽었다. 기동 검증은 통과했다).
+#
+# 계산은 `api/tofu-prov/scripts/lib.sh` 의 `mig_version`·`mig_build` 와 같다 —
+# 파일이 없을 때의 기본값(2.0.0 / 0)까지 같게 둔다. 그 두 함수가 태그의 근거이고
+# 여기서 추측하지 않는다. 2단계가 빌드 뒤 실제 태그와 이 값을 대조한다.
+def _read(path, default):
+    try:
+        with open(path, encoding='utf-8') as f:
+            v = f.read().strip()
+            return v if v else default
+    except OSError:
+        return default
+
+_pv = _read(os.path.join(repo_root, 'api/tofu-prov/VERSION'), '2.0.0')
+_pb = _read(os.path.join(repo_root, 'api/tofu-prov/BUILD'), '0')
+EXTRA['MIG_PROVISION_IMAGE'] = f'tofu-prov:{_pv}-b{_pb}'
+
 alphabet = string.ascii_letters + string.digits
 rnd = lambda n=32: ''.join(secrets.choice(alphabet) for _ in range(n))
 
@@ -328,6 +348,20 @@ else
     || fail "tofu-prov 빌드 실패 — api/tofu-prov/scripts/build_image.sh"
   ok "tofu-prov"
 fi
+
+# **빌드한 태그와 .env 의 값을 대조한다.** 1단계가 VERSION·BUILD 로 계산해 적어 두는데,
+# 빌드 스크립트가 다른 태그를 붙였으면(`--tag` 를 직접 주는 등) 둘이 갈린다. 갈린 채로
+# 두면 rest-api 가 없는 이미지를 찾아 **첫 작업에서** 404 로 죽는다 — 기동 검증은 통과한다.
+# 그래서 여기서 멈춘다. 고치는 자리는 `.env` 의 MIG_PROVISION_IMAGE 한 줄이다.
+built_img=$(docker image ls --format '{{.Repository}}:{{.Tag}}' | grep '^tofu-prov:' | head -1 || true)
+env_img=$(grep -m1 '^MIG_PROVISION_IMAGE=' "$ROOT/env/root.env" 2>/dev/null | cut -d= -f2- || true)
+if [ -n "$built_img" ] && [ -n "$env_img" ] && [ "$built_img" != "$env_img" ]; then
+  fail "프로비저닝 이미지 태그가 갈렸습니다
+     빌드된 것 : $built_img
+     .env 의 값: $env_img
+   env/root.env 의 MIG_PROVISION_IMAGE 를 빌드된 값으로 맞추고 다시 돌리십시오"
+fi
+[ -n "$built_img" ] && ok "프로비저닝 이미지 태그 일치: $built_img"
 fi
 
 # ── 3. bundle ─────────────────────────────────────────────────────────────
@@ -429,7 +463,15 @@ else
   tar -C "$PLUG" -xzf "$archive"
   zips=$(find "$PLUG" -name '*.zip' -type f | wc -l)
   [ "$zips" -gt 0 ] || fail "미러를 풀었는데 zip 이 없습니다 — $archive"
-  ok "미러 설치: provider zip ${zips}개  ($(basename "$archive"))"
+
+  # **컨테이너가 읽을 수 있게 만든다.** tofu-prov 는 `mig` 사용자로 돌고 이 디렉토리를
+  # bind mount 로 받는다. `mkdir -p` 는 umask 를 따르므로 umask 077 에서는 0700 이 되고,
+  # 그러면 컨테이너가 들어가지 못해 preflight 가 이렇게 거절한다 —
+  #   `cannot read the provider mirror … (PermissionError)` → 종료 2
+  # 2026-12-02 실측: 첫 마이그레이션이 여기서 죽었다. 기동 검증은 전부 통과했다.
+  # `a+rX` 는 디렉토리에 r+x, 파일에 r 만 준다(실행 비트는 있던 것만 유지).
+  chmod -R a+rX "$PLUG"
+  ok "미러 설치: provider zip ${zips}개  ($(basename "$archive"))  권한 $(stat -c %a "$PLUG")"
 fi
 fi
 
@@ -565,7 +607,19 @@ print(ipaddress.ip_interface(v).network if v else "")' 2>/dev/null || true)
      화면(scripts/control.sh)을 쓰려면 rest-api 용 admin 토큰이 하나 더 필요합니다:
        scripts/bootstrap_admin_token.sh     # 찍힌 mus_... 를 test/token 에 (한 번만 보입니다)
 
-  ③ 확인
+  ③ 원본·대상이 될 VM 에 agent 를 붙입니다 — **관리 VM 의 IP 하나만 주면 됩니다**
+     그 VM 에서(이 호스트가 아닙니다):
+       scp ${site_ip}:/project/deploy/site/enroll_agent.sh .
+       scp ${site_ip}:/project/scripts/install_agent.sh .
+       sudo ./enroll_agent.sh ${site_ip}
+
+     찍히는 vm_id 가 test/config.env 의 SOURCE= 에 넣는 값입니다.
+
+     **관리 VM 을 다시 깐 경우에는 --reset-state 를 붙이십시오.** 주소가 그대로면
+     agent 가 옛 vm id 와 명령 커서를 계속 들고 있는데, 새 DB 는 그 id 를 모릅니다 —
+     빠뜨리면 등록은 성공으로 보이고 작업이 imaging 에서 멈춥니다(오류가 안 납니다).
+
+  ④ 확인
        scripts/stack.sh verify
 
   (MIG_CMD_API_KEY · MIG_SECRET_KEY 는 위에서 이미 채웠습니다 — 손대지 마십시오.)

@@ -57,6 +57,21 @@ dps()  { docker ps -a  --filter "label=com.docker.compose.project=$PROJECT" --fo
 dvol() { docker volume ls --filter "label=com.docker.compose.project=$PROJECT" --format '{{.Name}}' 2>/dev/null || true; }
 dnet() { docker network ls --filter "label=com.docker.compose.project=$PROJECT" --format '{{.Name}}' 2>/dev/null || true; }
 
+# **이 설치가 만든 이미지.** 둘로 나뉘는데 전에는 앞의 것만 셌다 — `--all` 이 소스 트리를
+# 지우고도 `project-api`·`project-mq` 를 남겨, 다시 깔 때 옛 계층이 재사용됐다
+# (2026-12-03 실측: 관리 VM 에 `project-api:latest`·`project-mq:latest`·
+# `mig-mq-server:2.0.0-b1`·`tofu-prov:2.0.0-b17` 네 개가 있었다).
+#
+#   이름 고정  mig-mq-server · tofu-prov        — 스크립트가 태그를 붙인다
+#   compose    <프로젝트>-<서비스>              — compose 가 `build:` 서비스에 붙인다
+#
+# 받아온 공개 이미지(mariadb·nginx·rabbitmq·golang)는 **건드리지 않는다.** 이 설치가
+# 만든 것이 아니고, 지우면 다시 깔 때 내려받느라 느려진다.
+site_images() {
+  docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null \
+    | grep -E "^(mig-mq-server|tofu-prov|${PROJECT}-[a-z0-9_-]+):" || true
+}
+
 STATE_PATHS=(
   "$TARGET/env/root.env" "$TARGET/.env" "$TARGET/.env.bak" "$TARGET/.env.broken-backup"
   "$TARGET/test/token" "$TARGET/test/config.env"
@@ -79,7 +94,7 @@ if [ "$SCOPE_ALL" -eq 1 ]; then
   echo
   plan "--all: 소스 트리 전체  $TARGET"
   plan "--all: /etc/exports 의 $REPO_DIR 줄"
-  for img in $(docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep -E '^(mig-mq-server|tofu-prov):' || true); do
+  for img in $(site_images); do
     plan "--all: 이미지 $img"
   done
 fi
@@ -91,6 +106,11 @@ if [ "$SCOPE_REPO" -eq 1 ]; then
 fi
 
 if [ "$CHECK" -eq 1 ]; then
+  # **DB 가 사라지는 것의 뒷일도 「지울 것」에 든다.** 원본·대상 VM 의 재등록이 필요해지는데
+  # 그것은 이 VM 밖의 일이라 위 목록에 안 나온다. 먼저 보는 사람이 알아야 한다.
+  echo
+  plan "뒷일: 원본·대상 VM 을 다시 등록해야 합니다 (DB 가 지워져 옛 vm id 가 무효)"
+  plan "      sudo ./enroll_agent.sh <새 관리 VM IP> --reset-state"
   echo; echo "점검만 했습니다 — 아무것도 지우지 않았습니다."
   exit 0
 fi
@@ -156,7 +176,7 @@ if [ "$SCOPE_ALL" -eq 1 ]; then
     exportfs -ra 2>/dev/null || true
     ok "/etc/exports 에서 $REPO_DIR 줄을 뺐습니다"
   fi
-  for img in $(docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep -E '^(mig-mq-server|tofu-prov):' || true); do
+  for img in $(site_images); do
     docker rmi -f "$img" >/dev/null 2>&1 && say "이미지 $img"
   done
   rm -rf -- "$TARGET" && ok "$TARGET 를 지웠습니다"
@@ -179,9 +199,32 @@ fi
 
 echo
 echo "── 끝 ────────────────────────────────────────────────────"
+
+# **다시 깔 명령은 설치 경로에 따라 다르다.** 전에는 `install.sh`(꾸러미 경로)만 찍었는데
+# 이 저장소를 clone 해서 `scripts/setup.sh` 로 깐 관리 VM 이 더 흔하고, 그쪽에는
+# `install.sh` 가 애초에 없다 — 칠 수 없는 명령을 안내하고 있었다(2026-12-03).
+# 판정은 **남아 있는 파일**로 한다: `--all` 이면 트리가 없으니 둘 다 적는다.
 if [ "$SCOPE_ALL" -eq 1 ]; then
-  echo "  처음부터:  sudo ./prereq.sh  →  sudo ./install.sh --target $TARGET"
+  echo "  처음부터 (clone 경로):   git clone <저장소> $TARGET  →  cd $TARGET && scripts/setup.sh --yes"
+  echo "  처음부터 (꾸러미 경로):  sudo ./prereq.sh  →  sudo ./install.sh --target $TARGET"
+elif [ -f "$TARGET/scripts/setup.sh" ]; then
+  echo "  다시 설치:  cd $TARGET && scripts/setup.sh --yes"
+  echo "  (소스 트리와 적재한 이미지가 남아 있어 빠릅니다)"
 else
   echo "  다시 설치:  sudo ./install.sh --target $TARGET"
   echo "  (소스 트리와 적재한 이미지가 남아 있어 빠릅니다)"
 fi
+
+# **DB 를 지웠으면 원본·대상 VM 도 손봐야 한다.** 어느 범위에서도 DB 볼륨은 지워지므로
+# 항상 해당한다. 그 VM 들의 agent 는 `state/` 에 **옛 vm id 와 명령 커서**를 들고 있고,
+# 새 관리 VM 은 그 id 를 모른다. 주소가 그대로면 `enroll_agent.sh` 가 그것을 **가릴 수
+# 없어서**(관리 VM 의 DB 를 볼 수단이 없다) 비키지 않는다 — 그대로 두면 작업이
+# imaging 에서 멈추고 **오류가 한 줄도 안 난다**(2026-10-18 실측).
+#
+# 여기서 말해 주는 이유: 지우는 쪽은 DB 가 사라지는 것을 알지만, 나중에 등록하는 쪽은
+# 모른다. **아는 쪽이 말해야 한다.**
+echo
+echo "  ⚠ 원본·대상 VM 은 **다시 등록해야 합니다** — DB 를 지웠으므로 옛 vm id 가 무효입니다."
+echo "    같은 주소로 다시 깔면 agent 가 스스로 알지 못하므로 --reset-state 를 주십시오:"
+echo "         sudo ./enroll_agent.sh <새 관리 VM IP> --reset-state"
+echo "    (빠뜨리면 등록은 성공으로 보이고 작업이 imaging 에서 멈춥니다.)"
