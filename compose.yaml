@@ -204,11 +204,16 @@ services:
       # **값은 사이트마다 다르므로 여기 박지 않고 env/root.env 에 둔다.**
       MIG_PROVISION_MQ_URL: ${MIG_PROVISION_MQ_URL:-}
       MIG_PROVISION_REPORT_URL: ${MIG_PROVISION_REPORT_URL:-}
-      # b0(2026-09-21)은 소스보다 낡아 쓸 수 없다 — `cloud.py` 의 비밀번호 인증 지원(09-22)과
-      # `run.py` 의 spec.json 로더·agent 설치(09-28)가 전부 빠져 있어 현장 자격증명으로는
-      # `credential_missing` 종료 2 가 난다. 태그를 올려 어느 빌드인지 구분되게 한다
-      # (`api/tofu-prov/BUILD` 가 빌드 번호다 — 같은 태그를 덮어쓰면 구분할 수 없다).
-      MIG_PROVISION_IMAGE: ${MIG_PROVISION_IMAGE:-tofu-prov:2.0.0-b16}
+      # **기본값을 두지 않는다.** 여기 박는 숫자는 반드시 낡는다 — `api/tofu-prov/BUILD` 가
+      # 올라갈 때마다 태그가 바뀌는데 compose 는 그 파일을 읽지 못한다. 낡은 번호가 쓰이면
+      # rest-api 가 없는 이미지를 찾아 **첫 작업에서** `No such image` 로 죽고, 그때까지
+      # `first_run.sh` 와 `stack.sh verify` 는 전부 통과한다(2026-12-02 실측: 빌드 b17,
+      # 기본값 b16). 조용히 도는 것보다 여기서 거부하는 쪽이 낫다.
+      #
+      # 값은 env 생성기가 적는다 — `scripts/setup.sh` 는 VERSION·BUILD 로 계산하고
+      # `deploy/site/install.sh` 는 적재된 태그를 읽는다. 둘 중 하나로 세웠으면 채워져 있다.
+      # 직접 빌드했으면: docker image ls | grep tofu-prov
+      MIG_PROVISION_IMAGE: ${MIG_PROVISION_IMAGE:?env 에 설정하십시오 — setup.sh·install.sh 가 채웁니다. 직접 빌드했으면 docker image ls 의 tofu-prov 태그를 적습니다}
       MIG_PROVISION_MAX_TARGETS: ${MIG_PROVISION_MAX_TARGETS:-20} # migration 하나의 VM 수 상한
       MIG_PROVISION_ENROLL_TTL_SEC: ${MIG_PROVISION_ENROLL_TTL_SEC:-86400} # 새 VM 에 심는 enroll 토큰 수명
       # 새 VM 에 agent 를 심을 번들. **둘 다 있어야** user-data 에 agent 블록이 들어간다 —

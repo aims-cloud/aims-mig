@@ -355,7 +355,7 @@ func (h *ProgramHandler) Handle(ctx context.Context, msg mqclient.Message) Outco
 	}
 	workDir := h.Layout.CommandDir(msg.CommandID)
 	job := state.Job{
-		CommandID: msg.CommandID, Seq: msg.Seq, Kind: msg.Kind, Request: msg.Request,
+		CommandID: msg.CommandID, Message: msg.ID, Seq: msg.Seq, Kind: msg.Kind, Request: msg.Request,
 		Program: prog.Path, WorkDir: workDir, Status: state.JobRunning,
 		RebootExpected: rebootExpected,
 		Argv:           append([]string{prog.Path}, argv...),

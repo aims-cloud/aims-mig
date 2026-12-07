@@ -5,15 +5,25 @@
 #   ./install.sh                      /project 에 푼다
 #   ./install.sh --target /srv/mig    자리를 직접 준다
 #   ./install.sh --check              아무것도 바꾸지 않고 사전 점검만
+#   ./install.sh --no-run             푸는 것까지만 (기동·DB·exports 는 안 한다)
 #
-# ## 하는 일과 **안 하는 일**
+# ## 기본값은 **끝까지 한다**
 #
-# 한다:  사전 점검 → 지문 대조 → 소스 풀기 → 이미지 적재 → `env/root.env` 만들기
-#        (`site.env` 값 + 난수 비밀) → `.env` 링크 걸기 → 남은 할 일 안내
+# 인자 없이 돌리면 11단계를 모두 한다:
+#   1~5  사전 점검 → 지문 대조 → 소스 풀기 → 이미지 적재 → `env/root.env` 만들기
+#        (`site.env` 값 + 난수 비밀) → `.env` 링크 걸기
+#   6~11 `/etc/exports` 내보내기 → `scripts/first_run.sh --yes`(**컨테이너 기동 + DB 생성**)
+#        → operator 키 → rest-api admin 토큰 → OpenStack 자격증명·저장소·TUI → 검증
 #
-# **안 한다:** 컨테이너를 띄우지 않고, DB 를 만들지 않고, `/etc/exports` 를 고치지 않고,
-# **이미 있는 `env/root.env` 를 덮어쓰지 않는다.** 기동은 `scripts/first_run.sh` 가 한다 —
-# 그쪽이 9단계 멱등 절차를 이미 갖고 있고, 같은 것을 두 번 구현하지 않는다.
+# 기동 자체는 `scripts/first_run.sh` 를 불러서 한다 — 그쪽이 9단계 멱등 절차를 이미 갖고
+# 있고, 같은 것을 두 번 구현하지 않는다.
+#
+# ## `--no-run` 을 주면 5단계까지만 한다
+#
+# **그때는 안 한다:** 컨테이너를 띄우지 않고, DB 를 만들지 않고, `/etc/exports` 를 고치지
+# 않는다. 푼 자리에서 사람이 `scripts/first_run.sh` 를 직접 돌리는 경로다.
+#
+# **어느 모드든 이미 있는 `env/root.env` 는 덮어쓰지 않는다.**
 #
 # ## 비밀은 여기서 처음 생긴다
 #

@@ -45,10 +45,20 @@ interface ResourceRow {
 /** OpenStack 인스턴스의 리소스 타입. `sCloudVMID` 를 여기서 뽑는다. */
 const INSTANCE_TYPE = 'openstack_compute_instance_v2';
 
+/**
+ * 이 실행을 띄운 주체. `sOp='destroy'` 만으로는 **자동 보상(reaper)발과 사람 호출이
+ * 갈리지 않는다** — 그래서 주체를 행에 박는다(`vm_prov_run.sInitiatedBy`, 0023).
+ *
+ * **선택 필드로 두지 않는다.** 빠뜨리면 NULL 이 들어가 그 행만 영구히 분류 불가가
+ * 되는데, 그 분류 불가를 지우려고 만든 칼럼이다. 새 호출자가 컴파일 단계에서 정하게 한다.
+ */
+export type Initiator = 'user' | 'reaper';
+
 export interface RecordInput {
   requestId: string;
   seq: number;
   op: 'create' | 'destroy' | 'update';
+  initiatedBy: Initiator;
   /** 결과를 되짚어 적을 target. 없으면 `migration_target` 갱신을 건너뛴다 */
   targetId: number | null;
   cloudAuthId?: number;
@@ -286,6 +296,7 @@ export interface BeginInput {
   requestId: string;
   seq: number;
   op: 'create' | 'destroy' | 'update';
+  initiatedBy: Initiator;
   cloudAuthId?: number;
   stateDir: string;
   spec?: Record<string, unknown>;
@@ -327,13 +338,14 @@ export async function beginRun(input: BeginInput): Promise<number | null> {
   try {
     const [res] = await pool.execute<ResultSetHeader>(
       `INSERT INTO vm_prov_run
-         (sRequestID, nSeq, sOp, sTarget, sContainer, sStateDir, sSpecJSON, sStatus,
+         (sRequestID, nSeq, sOp, sInitiatedBy, sTarget, sContainer, sStateDir, sSpecJSON, sStatus,
           nCloudAuthID, sStartedAt, sRegistTime)
-       VALUES (?, ?, ?, 'openstack', ?, ?, ?, 'running', ?, ?, UTC_TIMESTAMP(3))`,
+       VALUES (?, ?, ?, ?, 'openstack', ?, ?, ?, 'running', ?, ?, UTC_TIMESTAMP(3))`,
       [
         input.requestId,
         input.seq,
         input.op,
+        input.initiatedBy,
         input.containerName,
         input.stateDir,
         input.spec ? JSON.stringify(input.spec) : null,
@@ -449,14 +461,15 @@ async function insertRun(input: RecordInput): Promise<number> {
   const vm = vmOf(r.result);
   const [res] = await pool.execute<ResultSetHeader>(
     `INSERT INTO vm_prov_run
-       (sRequestID, nSeq, sOp, sTarget, sContainer, sStateDir, sSpecJSON, sStatus,
+       (sRequestID, nSeq, sOp, sInitiatedBy, sTarget, sContainer, sStateDir, sSpecJSON, sStatus,
         nExitCode, sErrorCode, sErrorDetail, nRetryable, sResultJSON,
         nCloudAuthID, sVMID, sAccessIP, sFloatingIP, sStartedAt, sFinishedAt, sRegistTime)
-     VALUES (?, ?, ?, 'openstack', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(3))`,
+     VALUES (?, ?, ?, ?, 'openstack', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(3))`,
     [
       input.requestId,
       input.seq,
       input.op,
+      input.initiatedBy,
       r.containerName,
       input.stateDir,
       input.spec ? JSON.stringify(input.spec) : null,

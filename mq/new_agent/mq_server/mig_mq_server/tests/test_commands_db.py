@@ -252,6 +252,53 @@ def test_implicit_ack_skips_dead_commands(pool):
     assert row(pool, dead.command_id)["dtAckedAt"] is None
 
 
+def test_implicit_ack_never_acks_a_command_that_was_not_delivered(pool):
+    """A cursor alone must not close a command the agent never received.
+
+    `after` means "finished processing" (contract v3 §2), so an undelivered
+    command cannot be covered by it no matter how high the cursor is.
+    """
+    vm_id = vm()
+    undelivered = put(pool, vm_id, now=NOW)
+    # No fetch(): nDeliveryCount stays 0.
+    assert row(pool, undelivered.command_id)["nDeliveryCount"] == 0
+
+    acked = pool.run_in_transaction(lambda cur: commands.implicit_ack(cur, vm_id, 9999, now=NOW))
+    assert acked == []
+    assert row(pool, undelivered.command_id)["dtAckedAt"] is None
+
+    # Once it really is delivered, the same cursor closes it.
+    commands.fetch(pool, vm_id, 0, 10, now=NOW)
+    acked = pool.run_in_transaction(lambda cur: commands.implicit_ack(cur, vm_id, 9999, now=NOW))
+    assert [r["nID"] for r in acked] == [undelivered.command_id]
+
+
+def test_a_stale_cursor_from_another_backend_does_not_bury_seq_1(pool):
+    """The 2026-12-04 incident, as a test.
+
+    An agent re-pointed at a different management VM kept `state/inbox.json`,
+    so it polled the new backend with the old one's `after=1009`. The new
+    backend's first command was `seq=1` and had not been delivered yet; it used
+    to be acknowledged on the spot, which left the migration pending in
+    `imaging` forever with no error line anywhere.
+    """
+    vm_id = vm()
+    first = put(pool, vm_id, now=NOW)            # seq 1 on the new backend
+    stale_cursor = 1009                          # carried over from the old one
+
+    acked = pool.run_in_transaction(
+        lambda cur: commands.implicit_ack(cur, vm_id, stale_cursor, now=NOW))
+    assert acked == []
+
+    r = row(pool, first.command_id)
+    assert r["dtAckedAt"] is None, "a stale cursor buried an undelivered command"
+    assert r["sAckMode"] is None
+
+    # It is still deliverable, which is the whole point.
+    delivered = commands.fetch(pool, vm_id, 0, 10, now=NOW)
+    assert [c.command_id for c in delivered.messages] == [first.command_id]
+
+
 # --- dead-lettering / cancel ------------------------------------------------------
 
 

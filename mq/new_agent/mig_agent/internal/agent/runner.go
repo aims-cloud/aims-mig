@@ -251,7 +251,7 @@ func (r *Runner) Run(ctx context.Context) error {
 func (r *Runner) handle(ctx context.Context, msg mqclient.Message) bool {
 	// Both checks below mean "this was delivered again": the MQ is
 	// at-least-once and de-duplication is the VM's job (contract v3 §2.2).
-	if rec, ok := r.seen.Get(msg.CommandID); ok {
+	if rec, ok := r.seen.Lookup(msg.ID, msg.CommandID); ok {
 		r.stats.Duplicates.Add(1)
 		r.log.Infof("command %d (%s) was already processed on %s (%s); acknowledging again, not running it",
 			msg.CommandID, msg.Kind, rec.At, rec.Outcome)
@@ -297,6 +297,7 @@ func (r *Runner) handle(ctx context.Context, msg mqclient.Message) bool {
 
 	rec := state.Record{
 		CommandID: msg.CommandID,
+		MessageID: msg.ID,
 		Seq:       msg.Seq,
 		Kind:      msg.Kind,
 		Request:   msg.Request,
@@ -394,7 +395,7 @@ func (r *Runner) hasHandler(kind string) bool {
 // processOutOfOrder runs one command that arrived while another was running.
 // It journals and acks it but **leaves the cursor alone**.
 func (r *Runner) processOutOfOrder(ctx context.Context, msg mqclient.Message) {
-	if _, ok := r.seen.Get(msg.CommandID); ok {
+	if _, ok := r.seen.Lookup(msg.ID, msg.CommandID); ok {
 		return // already handled; nothing to do
 	}
 	out := r.execute(ctx, msg)
@@ -402,7 +403,7 @@ func (r *Runner) processOutOfOrder(ctx context.Context, msg mqclient.Message) {
 		return
 	}
 	if err := r.seen.Add(state.Record{
-		CommandID: msg.CommandID, Seq: msg.Seq, Kind: msg.Kind, Request: msg.Request,
+		CommandID: msg.CommandID, MessageID: msg.ID, Seq: msg.Seq, Kind: msg.Kind, Request: msg.Request,
 		Outcome: out.Status, Reason: out.Reason, At: r.now().UTC().Format(time.RFC3339),
 	}); err != nil {
 		// Without the journal entry the main loop would run this cancel a
@@ -455,7 +456,10 @@ func (r *Runner) advance(msg mqclient.Message) {
 	if msg.Seq <= r.after {
 		return
 	}
-	next := state.Inbox{After: msg.Seq, LastCommandID: msg.CommandID}
+	// Backend must go back in on every write: a cursor that forgets which MQ
+	// it was counted against is the 2026-12-04 failure again (state.Inbox).
+	next := state.Inbox{After: msg.Seq, LastCommandID: msg.CommandID,
+		Backend: state.NormalizeBackend(r.client.BaseURL())}
 	if err := state.SaveInbox(r.layout.InboxFile(), next, r.now()); err != nil {
 		// Keep the in-memory cursor where it is: a cursor we could not store
 		// would be lost at the next restart anyway, and replaying is safe.

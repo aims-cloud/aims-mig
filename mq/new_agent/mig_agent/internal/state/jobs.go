@@ -28,7 +28,11 @@ const (
 // cannot ask the kernel what happened to a process that no longer exists, so
 // the answer has to be on disk **before** the program is started.
 type Job struct {
-	CommandID int64  `json:"command_id"`
+	CommandID int64 `json:"command_id"`
+	// Message is the envelope's `id` (a uuid4 from the MQ). Carried so the
+	// restart sweep can journal this job under a key that survives a
+	// management-VM reinstall - command_id alone does not (see state.Record).
+	Message   string `json:"message,omitempty"`
 	Seq       int64  `json:"seq"`
 	Kind      string `json:"kind"`
 	Request   string `json:"request,omitempty"`

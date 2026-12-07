@@ -187,6 +187,19 @@ func runCmd(args []string) error {
 		inbox = state.Inbox{}
 	}
 
+	// A cursor counted against another management VM is not a cursor. Drop it
+	// before the first poll, or `nSeq > after` hides every command the new
+	// queue issues and the job hangs without an error line (state.Inbox).
+	if next, why := inbox.ForBackend(cfg.CommandURL); why != "" {
+		log.Warnf("inbox: starting from seq 0 - %s", why)
+		if err := state.SaveInbox(layout.InboxFile(), next, time.Now()); err != nil {
+			log.Errorf("cannot store the reset cursor in %s: %v", layout.InboxFile(), err)
+		}
+		inbox = next
+	} else {
+		inbox = next
+	}
+
 	retention := time.Duration(cfg.WorkRetentionDays) * 24 * time.Hour
 	seen, err := state.OpenSeen(layout.SeenFile(), retention, time.Now)
 	if err != nil {
@@ -445,6 +458,7 @@ func statusCmd(args []string) error {
 		out["after"] = inbox.After
 		out["cursor_updated_at"] = inbox.UpdatedAt
 		out["last_command_id"] = inbox.LastCommandID
+		out["cursor_backend"] = inbox.Backend
 	}
 	if seen, err := state.OpenSeen(layout.SeenFile(), 0, time.Now); err != nil {
 		out["seen_error"] = err.Error()

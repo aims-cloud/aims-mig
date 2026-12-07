@@ -273,32 +273,28 @@ PY
 # --- 1. .env 점검 ---------------------------------------------------------
 fr_step_env() {
   local example="${ROOT}/env/root.env.example"
+  # **여기서 .env 를 만들지 않는다.** .env 는 env/root.env 로 가는 링크다(CLAUDE.md §6).
+  # example 을 .env 자리에 복사하면 링크가 아닌 일반 파일이 생겨 compose 는 example
+  # 기본값을, 다른 스크립트들(setup.sh · install.sh · next_target_seq.sh ·
+  # migrate_watch.sh)은 env/root.env 를 읽어 **값이 둘로 갈라진다.** 증상은 비밀번호를
+  # 채웠는데도 컨테이너가 기본값으로 뜨는 것이고, 원인에서 멀다.
+  # env 생성 규칙은 scripts/setup.sh 와 deploy/site/install.sh 의 **쌍**이다
+  # (setup.sh 머리 주석: 「한쪽만 고치면 갈라진다」). 여기에 세 번째 생성기를 두지 않고
+  # 만드는 쪽으로 보낸다.
   if [[ ! -f "$ENV_FILE" ]]; then
-    if [[ ! -f "$example" ]]; then
-      bad ".env 가 없고 ${example} 도 없다"
-      hint "scripts/setup.sh --from env 가 env/root.env.example 로 만든다 (README.md 의 「환경 설정」)"
-      return "$EXIT_USAGE"
-    fi
-    say "${ENV_FILE} 가 없다. ${example} 를 복사할 수 있다 (값은 복사 뒤에 직접 채운다)."
     if (( DRY_RUN )); then
-      fr_plan "cp ${example} ${ENV_FILE} 여부를 물어본 뒤 chmod 600"
-      skip ".env 없음 (--dry-run 이라 복사하지 않았다)"
-      fr_next "복사 뒤 비밀번호를 직접 채운다 (KAFKA_CLUSTER_ID 는 --cdc 로 CDC 를 켤 때만 필요)"
+      fr_plan "여기서 멈춘다 — .env 는 scripts/setup.sh --from env 가 만든다"
+      skip ".env 없음 (--dry-run)"
+      fr_next "scripts/setup.sh --from env 로 env/root.env 와 .env 링크를 만든 뒤 다시 돌린다"
       return 0
     fi
-    local rc=0
-    fr_confirm "cp ${example} ${ENV_FILE} 를 실행할까? (기존 파일을 덮어쓰지는 않는다)" || rc=$?
-    if (( rc )); then
-      bad ".env 가 없어 더 진행할 수 없다"
-      hint "cp ${example} ${ENV_FILE} 후 chmod 600 ${ENV_FILE}"
-      return "$rc"
-    fi
-    cp -- "$example" "$ENV_FILE"
-    chmod 600 -- "$ENV_FILE"
-    ok ".env 생성: ${ENV_FILE} (600)"
-  else
-    ok ".env 있음: ${ENV_FILE}"
+    bad ".env 가 없다 — 이 스크립트는 .env 를 만들지 않는다"
+    hint "scripts/setup.sh --from env 가 env/root.env 를 만들고(비밀 난수·주소 파생) .env 링크까지 건다 (README.md 의 「환경 설정」)"
+    hint "맨 VM 에 꾸러미를 푸는 경로라면 deploy/site/install.sh 가 같은 일을 한다"
+    [[ -f "$example" ]] || hint "${example} 도 없다 — 저장소가 온전한지 먼저 본다"
+    return "$EXIT_USAGE"
   fi
+  ok ".env 있음: ${ENV_FILE}"
 
   local mode
   mode=$(stat -Lc '%a' "$ENV_FILE" 2>/dev/null || printf '%s' "")

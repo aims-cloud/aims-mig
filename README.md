@@ -187,16 +187,23 @@ printf %s 'mus_...' > token && chmod 600 token
 # 돌아가는 관리 VM 에서
 deploy/site/package.sh                  # dist/site-<날짜>/ 에 꾸러미 생성
 
-# 새 VM 에서
-deploy/site/prereq.sh                   # docker 등 사전 준비
-./install.sh --check                    # 점검만
-./install.sh                            # 소스 전개, 이미지 적재, env/root.env 생성
-scripts/first_run.sh                    # 기동
+# 새 VM 에서 — 꾸러미를 풀고 **그 안에서** 돌린다. 둘 다 root 가 필요하다
+sudo ./prereq.sh                        # docker 등 사전 준비
+sudo ./install.sh --check               # 점검만
+sudo ./install.sh                       # 전개 → 이미지 적재 → env 생성 → exports → 첫 기동 → operator 키
 ```
 
+`prereq.sh`·`install.sh`·`uninstall.sh` 는 **꾸러미 루트에 들어 있다** — 새 VM 에는 저장소가
+없으므로 `deploy/site/...` 경로로 부를 수 없다. **`--check` 도 root 가 필요하다**(root 가
+아니면 `install.sh` 가 그 자리에서 멈춘다).
+
 꾸러미에는 비밀이 들어가지 않는다. `package.sh` 는 묶은 뒤 결과물을 다시 훑어 금지 경로가
-들어갔는지 검사하고, 걸리면 꾸러미를 지우고 종료 코드 1 을 돌려준다. `install.sh` 는 컨테이너를
-띄우지 않으며 기동은 `first_run.sh` 가 한다.
+들어갔는지 검사하고, 걸리면 꾸러미를 지우고 종료 코드 1 을 돌려준다.
+
+**`install.sh` 는 기본으로 끝까지 간다**(2026-12-04 정정). `scripts/first_run.sh --yes` 를
+7단계에서 직접 부르고, 6단계가 `/etc/exports` 에 저장소 줄을 넣고, 8단계가 operator 키를
+발급해 `env/root.env` 에 쓴다. **기동까지 하지 않으려면 `--no-run` 을 준다** — 전에 이 자리에
+적혀 있던 「컨테이너를 띄우지 않는다」는 그 경우에만 맞다.
 
 ## 네트워크 요건
 
@@ -267,7 +274,8 @@ DB(3306)와 RabbitMQ 관리 UI(15672)도 같은 주소에만 열린다. client V
 
 ## API 경로 요약
 
-라우트 42개. `/api/v1` 은 운영자와 도구가 쓰는 조작 창구이고, `/report/v1` 은 client VM 이 보고를
+`/api/v1` 과 `/report/v1` 두 면에 라우트 42개(`GET /health`·`POST /ping` 은 두 면 밖이라 세지
+않았다). `/api/v1` 은 운영자와 도구가 쓰는 조작 창구이고, `/report/v1` 은 client VM 이 보고를
 올리는 면이다. 두 면은 서로 다른 토큰을 쓴다.
 
 | 경로 | 설명 |

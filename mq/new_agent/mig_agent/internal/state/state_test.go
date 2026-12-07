@@ -309,3 +309,149 @@ func TestQuarantineStateMovesEverythingAside(t *testing.T) {
 		t.Fatalf("the second quarantine overwrote the first: %s", second)
 	}
 }
+
+func TestSeenLookupIgnoresAReusedCommandIDFromAnotherSite(t *testing.T) {
+	// The 2026-12-04 shape: the management VM was reinstalled, so
+	// vm_command.nID starts at 1 again and the old journal's command 1 has
+	// nothing to do with the new site's command 1.
+	p := filepath.Join(t.TempDir(), "seen.jsonl")
+	now := time.Date(2026, 12, 4, 4, 0, 0, 0, time.UTC)
+	s, err := OpenSeen(p, 7*24*time.Hour, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Add(Record{
+		CommandID: 1, MessageID: "11111111-1111-4111-8111-111111111111",
+		Seq: 1, Kind: "backup.start", Outcome: OutcomeDone,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Same command_id, different command: must NOT be treated as processed.
+	if _, ok := s.Lookup("22222222-2222-4222-8222-222222222222", 1); ok {
+		t.Fatal("a reused command_id was answered by another site's record")
+	}
+	// The real one is still found by its own uuid.
+	if _, ok := s.Lookup("11111111-1111-4111-8111-111111111111", 1); !ok {
+		t.Fatal("the record was not found by its own message id")
+	}
+	// And by a different command_id too - the uuid is what decides.
+	if _, ok := s.Lookup("11111111-1111-4111-8111-111111111111", 987); !ok {
+		t.Fatal("the uuid must decide regardless of command_id")
+	}
+}
+
+func TestSeenLookupStillHonoursRecordsWrittenBeforeMessageIDExisted(t *testing.T) {
+	// Upgrading must not forget what the agent already finished, or a command
+	// whose ack never landed would run a second time.
+	p := filepath.Join(t.TempDir(), "seen.jsonl")
+	legacy := "{\"command_id\":42,\"seq\":3,\"kind\":\"backup.start\"," +
+		"\"outcome\":\"done\",\"at\":\"2026-12-04T04:00:00Z\"}\n"
+	if err := os.WriteFile(p, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 4, 5, 0, 0, 0, time.UTC)
+	s, err := OpenSeen(p, 7*24*time.Hour, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.BadLines() != 0 {
+		t.Fatalf("the legacy line should parse: bad=%d", s.BadLines())
+	}
+	rec, ok := s.Lookup("33333333-3333-4333-8333-333333333333", 42)
+	if !ok || rec.Kind != "backup.start" {
+		t.Fatalf("a legacy record must still match by command_id: %+v %v", rec, ok)
+	}
+	// But a legacy record must not answer for a command_id it never held.
+	if _, ok := s.Lookup("33333333-3333-4333-8333-333333333333", 43); ok {
+		t.Fatal("legacy fallback matched the wrong command_id")
+	}
+}
+
+func TestSeenPruneRebuildsTheMessageIndex(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "seen.jsonl")
+	now := time.Date(2026, 12, 4, 4, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	s, err := OpenSeen(p, time.Hour, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keep := "44444444-4444-4444-8444-444444444444"
+	old := "55555555-5555-4555-8555-555555555555"
+	if err := s.Add(Record{CommandID: 1, MessageID: old, Kind: "a", Outcome: OutcomeDone,
+		At: now.Add(-48 * time.Hour).Format(time.RFC3339)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Add(Record{CommandID: 2, MessageID: keep, Kind: "b", Outcome: OutcomeDone,
+		At: now.Format(time.RFC3339)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Prune(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s.Lookup(keep, 2); !ok {
+		t.Fatal("prune dropped a live record from the message index")
+	}
+	if _, ok := s.Lookup(old, 1); ok {
+		t.Fatal("prune kept a stale record in the message index")
+	}
+}
+
+func TestInboxCursorIsVoidedWhenTheBackendChanges(t *testing.T) {
+	// 2026-12-04: the agent was re-pointed at another management VM and kept
+	// after=1009. The new queue numbers from 1, and _FETCH_SQL selects
+	// nSeq > after, so every command it issued was invisible.
+	old := Inbox{After: 1009, Backend: "http://10.77.0.102:54000", LastCommandID: 77}
+	next, why := old.ForBackend("http://192.168.3.167:54000")
+	if why == "" {
+		t.Fatal("a cursor from another backend must be reported as reset")
+	}
+	if next.After != 0 || next.LastCommandID != 0 {
+		t.Fatalf("cursor was not voided: %+v", next)
+	}
+	if next.Backend != "http://192.168.3.167:54000" {
+		t.Fatalf("the new backend was not recorded: %q", next.Backend)
+	}
+}
+
+func TestInboxCursorSurvivesTheSameBackend(t *testing.T) {
+	in := Inbox{After: 1009, Backend: "http://10.77.0.102:54000"}
+	// A trailing slash is not a different server.
+	for _, same := range []string{"http://10.77.0.102:54000", "http://10.77.0.102:54000/"} {
+		next, why := in.ForBackend(same)
+		if why != "" || next.After != 1009 {
+			t.Fatalf("%q was treated as a different backend: %+v %q", same, next, why)
+		}
+	}
+}
+
+func TestInboxCursorFromAnOlderAgentIsLeftAlone(t *testing.T) {
+	// Files written before Backend existed cannot be judged. Resetting them
+	// would replay every unacked command on every machine at once on upgrade.
+	in := Inbox{After: 1009}
+	next, why := in.ForBackend("http://10.77.0.102:54000")
+	if why != "" {
+		t.Fatalf("an unknown backend must not reset the cursor: %q", why)
+	}
+	if next.After != 1009 {
+		t.Fatalf("cursor was lost: %+v", next)
+	}
+	if next.Backend != "http://10.77.0.102:54000" {
+		t.Fatalf("the backend should be stamped on from now on: %q", next.Backend)
+	}
+}
+
+func TestInboxCursorRoundTripsTheBackend(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "inbox.json")
+	now := time.Date(2026, 12, 7, 4, 0, 0, 0, time.UTC)
+	if err := SaveInbox(p, Inbox{After: 5, Backend: "http://mq:54000"}, now); err != nil {
+		t.Fatal(err)
+	}
+	in, err := LoadInbox(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in.Backend != "http://mq:54000" || in.After != 5 {
+		t.Fatalf("backend did not survive the file: %+v", in)
+	}
+}

@@ -96,12 +96,17 @@ func RecoverJobs(layout state.Layout, seen *state.Seen, sink report.Sink, vmID s
 		if err := state.SaveJob(layout.JobsDir(), job); err != nil {
 			log.Errorf("cannot update the job record for command %d: %v", job.CommandID, err)
 		}
-		if seen == nil || seen.Has(job.CommandID) {
+		if seen == nil {
+			continue
+		}
+		// Lookup and not Has: this job's own message id is the key that
+		// survives a reinstall, and a legacy record is still honoured.
+		if _, already := seen.Lookup(job.Message, job.CommandID); already {
 			continue
 		}
 		if err := seen.Add(state.Record{
-			CommandID: job.CommandID, Seq: job.Seq, Kind: job.Kind, Request: job.Request,
-			Outcome: outcome, Reason: reason, At: stamp,
+			CommandID: job.CommandID, MessageID: job.Message, Seq: job.Seq, Kind: job.Kind,
+			Request: job.Request, Outcome: outcome, Reason: reason, At: stamp,
 		}); err != nil {
 			log.Errorf("cannot journal the recovered command %d: %v", job.CommandID, err)
 		}

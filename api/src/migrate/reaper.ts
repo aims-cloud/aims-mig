@@ -16,10 +16,15 @@ import * as provrecord from './provrecord.js';
  * 아무도 돌리지 않으면 **클라우드에 과금되는 VM 이 남고 아무 기록에도 안 잡힌다.**
  * 화면에는 실패한 migration 하나로만 보인다.
  *
- * **지금은 destroy 를 실제로 못 돌린다**(§9.2-20 — api 컨테이너에 docker 소켓이 없다).
- * 그래도 이 코드를 지금 넣는 이유는 둘이다.
- *   1. **대상을 찾아 눈에 보이게** 한다 — `GET /api/v1/orphans` 와 경고 로그
- *   2. 실행부가 붙는 순간 **코드 변경 없이** 실제 보상이 시작된다
+ * **배선은 돼 있다**(2026-12-04 실측 — 옛 주석의 「api 컨테이너에 docker 소켓이 없다」는
+ * 더 이상 사실이 아니다). `compose.yaml` 이 `api` 서비스에 `/var/run/docker.sock` 을
+ * 마운트하고, api 는 uid 1000 이지만 docker 그룹(gid 988)에 속해 그 소켓을 호출할 수
+ * 있다. `MIG_PROVISION_MODE=docker` 에서 `index.ts` 의 타이머가 `reap()` 을 부른다.
+ *
+ * **그러나 이 경로가 실제로 destroy 를 성공시킨 기록은 아직 없다.** 지금까지
+ * `bProvPending = 1` 인 후보가 0건이어서 한 번도 밟히지 않았다(`vm_prov_run` 의 destroy
+ * 기록은 모두 사람이 부른 경로이고, `sOp` 만으로는 구분되지 않는다). 첫 보상이 돌 때는
+ * `GET /api/v1/orphans` 와 경고 로그로 결과를 직접 확인한다.
  */
 
 /** 보상 대상: migration 이 끝났는데 아직 pending marker 가 남아 있는 target. */
@@ -115,6 +120,7 @@ export async function reap(): Promise<ReapReport> {
             requestId: t.sRequestID,
             seq: t.nSeq,
             op: 'destroy',
+            initiatedBy: 'reaper',
             cloudAuthId: t.nCloudAuthID ?? undefined,
             stateDir: t.sStateDir,
             containerName,
@@ -148,6 +154,7 @@ export async function reap(): Promise<ReapReport> {
         requestId: t.sRequestID,
         seq: t.nSeq,
         op: 'destroy',
+        initiatedBy: 'reaper',
         targetId: t.nID,
         cloudAuthId: t.nCloudAuthID ?? undefined,
         stateDir: t.sStateDir,

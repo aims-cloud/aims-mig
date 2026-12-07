@@ -343,17 +343,49 @@ def ack(cur: Any, command_id: int, *, now: float | None = None) -> dict | None:
 
 
 def implicit_ack(cur: Any, vm_id: str, after_seq: int, *, now: float | None = None) -> list[dict]:
-    """``inbox?after=N`` acknowledges every unacked live command with ``seq <= N``.
+    """``inbox?after=N`` acknowledges every unacked live command with ``seq <= N``
+    **that was actually delivered**.
 
     Recorded with ``sAckMode='implicit'`` so it can be told apart from
     ``POST /inbox/ack``. Returns the rows that were newly acknowledged.
+
+    **Why ``nDeliveryCount > 0``.** The contract defines ``after`` as the seq of
+    the last command the agent has *finished processing*, never the last one it
+    received (agent ``internal/state/inbox.go:14-15``, contract v3 §2). A command
+    that was never handed out cannot have been processed, so acknowledging it on
+    the strength of a cursor alone is always wrong.
+
+    Without the guard a **stale cursor silently buries new commands**. Measured
+    2026-12-04: an agent was re-pointed at a different management VM without
+    clearing ``state/inbox.json``, so it polled the new backend with the old
+    backend's ``after=1009``. The new backend's ``backup.start`` was ``seq=1``,
+    and this query acknowledged it **without ever delivering it**
+    (``dtAckedAt`` set, ``nDeliveryCount=0``, ``sAckMode='implicit'``). The
+    migration then sat in ``imaging`` forever and **not one error line was
+    written anywhere** - the command had been "handled" as far as the queue knew.
+
+    The same hole has a second entrance with no backend change at all: when a
+    VM's rows are all gone the sweeper drops its ``vm_command_seq`` row, the next
+    command comes out as ``seq=1``, and the agent's remembered cursor buries that
+    one too (HANDOFF §1.2 92). One condition closes both doors.
+
+    **Clamping the cursor instead does not work.** Capping ``after_seq`` at the
+    VM's highest existing seq leaves 1009 -> 1 in the case above, and ``seq <= 1``
+    still swallows the row.
+
+    Peeking is safe to exclude: ``GET /inbox/peek`` deliberately does not bump
+    ``nDeliveryCount`` (see ``_PEEK_SQL``), and nothing is ever executed from it -
+    the cancel watch is its only caller and it acknowledges what it finds
+    **explicitly**, through ``POST /inbox/ack`` (agent
+    ``internal/agent/cancelwatch.go:55-58``). So no command the agent legitimately
+    finished is left unacknowledged by this guard.
     """
     if after_seq <= 0:
         return []
     now_dt = utc_datetime(time.time() if now is None else now)
     cur.execute(
         f"SELECT {_ACKED_COLUMNS} FROM vm_command WHERE sVMID = %s AND dtAckedAt IS NULL AND nSeq <= %s "
-        "AND dtDeadAt IS NULL ORDER BY nSeq FOR UPDATE",
+        "AND dtDeadAt IS NULL AND nDeliveryCount > 0 ORDER BY nSeq FOR UPDATE",
         (vm_id, after_seq))
     rows = list(cur.fetchall())
     if not rows:

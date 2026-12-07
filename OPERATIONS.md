@@ -403,8 +403,32 @@ agent 가 받은 VM 토큰을 저장한다.
 
 바이너리까지 다시 깔려면 `--force` 를 준다.
 
-다른 관리 VM 으로 옮기는 경우에는 옛 `state/` 를 비켜 둔다. 토큰·vm id·명령 커서가 거기
-있다.
+**주소가 바뀌면** `enroll_agent.sh` 가 옛 `state/` 를 `state.old-site.<시각>` 으로 비켜 둔다
+(지우지 않는다). 토큰·vm id·명령 커서가 거기 있다.
+
+**주소가 그대로인데 관리 VM 을 다시 깔았으면 `--reset-state` 를 줘야 한다.**
+
+```bash
+sudo ./enroll_agent.sh <관리 VM IP> --reset-state
+```
+
+주소가 같으면 위 검사가 「고칠 것 없음」으로 끝나 `state/` 를 비키지 않는다. 그런데 관리 VM
+을 다시 깔면 DB 가 새것이라 **그 vm id 를 아무도 모른다.** 스크립트는 관리 VM 의 DB 를 볼
+수단이 없어 이것을 가릴 수 없다 — 그래서 운영자가 알려 준다.
+
+빠뜨리면 이렇게 된다.
+
+| 남는 것 | 결과 |
+|------|------|
+| `state/vm.json` 의 옛 vm id | 보고가 `422 vm_id_mismatch` 로 거부된다 |
+| `state/inbox.json` 의 옛 명령 커서 | 새 관리 VM 은 seq 1 부터 발행하는데 커서가 앞서 있으면 그 명령들이 **배달 없이 처리된 것으로 기록**된다 — 작업이 imaging 에서 멈추고 **오류가 한 줄도 안 난다** |
+| `state/seen.jsonl` 의 옛 명령 기록 | 중복 제거 키가 `command_id` 다. 관리 VM 을 다시 깔면 MQ 의 `vm_command.nID`(DB `mig_manager`)가 1 부터 다시 나오므로 **id 가 겹치는 새 명령이 「이미 했다」로 실행 없이 재ack** 된다. **위 커서와 증상이 같고 원인이 다르다** — 커서는 앞선 구간만 삼키지만 이쪽은 id 가 겹치는 동안 계속 삼킨다 |
+
+끝에 **「새로 받은 id 입니다」**가 붙으면 비키고 새로 등록된 것이다. 「기존 vm_id 를 그대로
+씁니다」는 **등록을 건너뛴 것**이고, 관리 VM 을 그대로 쓰는 중이면 그것이 정상이다
+(`state/` 에 쓸 수 있는 vm id 가 있으면 agent 는 등록하지 않는다).
+
+자세한 것은 7절의 「관리 VM 을 다시 깔았을 때」.
 
 ### 목록 확인
 
@@ -477,27 +501,172 @@ REPO_MOUNT_PATH=/mnt/repository
 
 ```bash
 cd /project
-scripts/stack.sh status
-scripts/stack.sh verify
-scripts/control.sh
+scripts/stack.sh status        # 서비스가 떠 있나
+scripts/stack.sh verify        # 구성요소끼리 닿나
+scripts/control.sh             # 화면
 ```
 
-| 증상 | 볼 곳 |
-|------|------|
-| 작업 등록이 500 | `MIG_CMD_API_KEY` 가 비어 있는지 (1절) |
-| 자원 목록이 0개 | 동기화를 기다렸는지 (4절) |
-| VM 은 생겼는데 등록이 안 온다 | 대상에서 `<관리 VM>:3000` 에 닿는지 |
-| 등록은 됐는데 명령이 안 내려간다 | 같은 곳의 `:8000` |
-| cloud-init 이 번들을 못 받는다 | `:8088` 과 `.sha256` |
-| 옮긴 VM 이 부팅하지 않는다 | `IMAGE` 의 펌웨어가 원본과 같은지 (4절) |
-| 백업이 저장소 마운트에서 막힌다 | 2절 마운트 확인. 원본에 `nfs-common` 이 있는지 |
-| `tofu init` 이 조용히 실패한다 | `MIG_PROVISION_PLUGIN_DIR` 이 실재하는 미러를 가리키는지 |
-| 작업이 imaging 에서 멈춘다 | 옛 사이트의 `state/inbox.json` 커서 (5절) |
-| 작업이 「시작됨」에 남고 VM 이 없다 | `MIG_PROVISION_MODE` 가 `docker` 인지 |
-| agent 쪽 | 원본 VM 의 `/opt/mig/agent/logs/agent.log` |
-| 서비스 쪽 | `docker compose logs api` · `logs mig-mq-api` |
+### 로그를 어디서 보나
 
----
+작업이 끝나면 `migrate_full.sh` 가 한곳에 모아 둔다. **먼저 볼 것은 `timeline.log` 다.**
+
+```
+test/out/<작업이름>/logs/
+├── timeline.log           사람이 읽는 시간순 기록
+├── migration.json         최종 상태·명령별 시각
+├── progress-log.json      벤더 줄 원문
+├── prov-01-spec.json      프로비저닝에 보낸 사양
+├── prov-01-result.json    프로비저닝 결과 — 실패 원인이 여기 있다
+└── container-구간.log     api·mq 로그의 이 작업 구간
+```
+
+**프로비저닝이 실패하면 `prov-01-result.json` 을 본다.** `timeline.log` 에는 증상만 남고
+원인은 그 파일의 `error.detail` 에 있다.
+
+그 밖의 자리.
+
+| 무엇 | 어디 |
+|------|------|
+| agent | 원본·대상 VM 의 `/opt/mig/agent/logs/agent.log` |
+| 서비스 | `docker compose logs api` · `logs mig-mq-api` |
+| tofu 실행 | `/var/lib/mig/prov/<요청 id>-01/logs/` |
+
+### 겪은 오류와 대응
+
+**설치·기동**
+
+| 메시지 | 원인 | 대응 |
+|------|------|------|
+| `docker 가 없습니다` 로 0단계가 멈춘다 | 맨 VM | `setup.sh --yes` 로 돌리면 `prereq.sh` 를 불러 설치한다 |
+| `비대화형 실행에서는 --yes 없이 진행하지 않는다` | `first_run.sh` 가 `.env` 를 고치려는데 tty 가 없다 | `setup.sh --yes` 로 돌린다 |
+| `ubuntu` 가 `setup.sh` 를 읽지 못한다 | 복제할 때 umask 가 077 이어서 `/project` 가 `0700` | `umask 022` 로 다시 복제한다 |
+| `required variable MIG_PROVISION_IMAGE is missing a value` | `.env` 에 그 칸이 없다. compose 는 기본값을 두지 않는다 | `docker image ls \| grep tofu-prov` 의 태그를 `env/root.env` 에 적는다 |
+
+**토큰·자격증명**
+
+| 메시지 | 원인 | 대응 |
+|------|------|------|
+| `[실패] 살아 있는 admin 토큰이 이미 1개 있다` | 이미 발급됐다. 원문은 다시 볼 수 없다 | `--force` 로 새로 만들고 옛 id 를 `DELETE /tokens/<id>` 로 폐기 (1절) |
+| `Missing value auth-url required for auth plugin password` | `openstack` 명령이 로그인되지 않았다 | `source openrc.sh` 를 먼저 한다 (4절) |
+| `auth_url 이 평문 http 다` 경고 | http 로 등록했다 | 경고이고 거부가 아니다. 그대로 저장된다 |
+| 자원 목록이 전부 `0개` | 동기화가 아직 안 돌았다. 기동 60초 뒤 1회 + 24시간 간격 | `docker compose restart api` 하고 70초 기다린다 (4절) |
+
+**작업 실행**
+
+| 메시지 | 원인 | 대응 |
+|------|------|------|
+| `MIG_CMD_API_KEY 가 없어 MQ 서버에 명령을 넣을 수 없다` | 비워 둔 칸이 그대로다 | operator 키를 발급해 `env/root.env` 에 넣고 `up -d api` (1절) |
+| 작업이 「시작됨」에 남고 VM 이 생기지 않는다 | `MIG_PROVISION_MODE` 가 `disabled` | `.env` 에서 `docker` 로 바꾸고 `up -d api` |
+| `No such image: tofu-prov:2.0.0-bNN` | `.env` 의 태그와 실제 이미지가 다르다 | `docker image ls \| grep tofu-prov` 의 태그로 맞추고 `up -d api` |
+| `cannot read the provider mirror ... (PermissionError)` | 미러 디렉토리가 `0700` 이다. 컨테이너는 `mig`(uid 10001)로 돈다 | `chmod -R a+rX api/tofu-prov/plugins` |
+| `resources.json 이 없다 — 컨테이너가 쓰기 전에 죽었을 수 있다` | 증상이다. 원인은 따로 있다 | `prov-01-result.json` 의 `error.detail` 을 본다 |
+| `tofu init` 이 조용히 실패한다 | `MIG_PROVISION_PLUGIN_DIR` 이 없는 경로를 가리킨다 | 실재하는 미러 경로로 맞춘다 |
+| 작업이 imaging 에서 멈춘다. **오류가 한 줄도 안 난다** | **원인이 둘이고 증상이 같다.** ① 옛 `state/inbox.json` 커서가 남았다 — 새 관리 VM 은 seq 1 부터 발행하는데 커서가 앞서 있으면 그 명령들이 **배달 없이 implicit ack** 된다 ② 옛 `state/seen.jsonl` 이 남았다 — 중복 제거 키가 `command_id` 이고 새 DB 는 MQ 의 `vm_command.nID`(DB `mig_manager`)를 1 부터 다시 내주므로 **id 가 겹치는 새 명령이 「이미 했다」로 재ack** 된다. **①만 지우고 ②를 남겨 그대로 막힌 적이 있다**(2026-12-06) | 그 VM 에서 `enroll_agent.sh <관리 VM> --reset-state` (5절). `state/` 를 통째로 비키므로 ①②가 함께 간다 — **파일을 골라 지우지 마라** |
+| `복구 뒤 재부팅을 602초 기다렸으나 VM 이 돌아오지 않았다` | 먼저 복원본이 실제로 떠 있는지 본다. **떠 있으면** 제어 평면이 복원본을 알아보지 못한 것이다 | 복원본에 들어가 보고, 떠 있으면 아래 「복원본을 알아보지 못할 때」를 본다 |
+
+**VM 과 저장소**
+
+| 증상 | 원인 | 대응 |
+|------|------|------|
+| 대상 VM 이 생겼는데 등록이 오지 않는다 | 그 VM 에서 `<관리 VM>:3000` 에 닿지 않는다 | 네트워크가 관리 VM 과 같은 대역인지, 보안그룹이 열렸는지 |
+| 등록은 됐는데 명령이 내려오지 않는다 | `:8000` 이 막혔다. `:3000` 과 다른 서비스다 | 그 포트를 연다 |
+| cloud-init 이 번들을 받지 못한다 | `:8088` 이 막혔거나 `.sha256` 이 없다 | `curl` 로 번들과 해시를 받아 본다 |
+| 옮긴 VM 이 부팅하지 않는다 | `IMAGE` 의 펌웨어가 원본과 다르다 | 원본이 UEFI 면 UEFI 이미지를 쓴다 (4절) |
+| 백업이 저장소 마운트에서 막힌다 | `nfs-common` 이 없거나 exports 가 없다 | 2절의 마운트 확인을 한다 |
+| 마운트한 파일 소유자가 `nobody` 다 | `no_root_squash` 가 빠졌다 | exports 줄에 넣고 `exportfs -ra` |
+
+### 같은 모양의 함정
+
+위 표의 「작업 실행」 넷은 원인이 하나다. **`setup.sh` 가 만든 산출물과 `.env` 의 값이
+어긋나는 것이다.** 어긋나도 `first_run.sh` 와 `stack.sh verify` 는 전부 통과하고, **첫 작업에서**
+죽는다. 기동 검증은 서비스가 떠서 서로 닿는지만 보기 때문이다.
+
+작업을 걸기 전에 이 넷을 직접 본다.
+
+```bash
+cd /project
+grep -E '^MIG_PROVISION_(MODE|IMAGE|PLUGIN_DIR)=|^MIG_CMD_API_KEY=' env/root.env
+docker image ls --format '{{.Repository}}:{{.Tag}}' | grep '^tofu-prov:'
+stat -c '%A %n' api/tofu-prov/plugins
+```
+
+`MIG_PROVISION_IMAGE` 가 `docker image ls` 의 태그와 같고, `plugins` 가 `drwxr-xr-x` 이고,
+`MODE` 가 `docker` 이고, `MIG_CMD_API_KEY` 가 비어 있지 않으면 된다.
+
+### 복원본을 알아보지 못할 때
+
+복구가 끝나면 복원본이 다시 등록하고, 그 등록이 `restored` 로 판정되어야 작업이 닫힌다.
+판정이 안 나면 **복원본이 멀쩡히 떠 있어도** `MIG_REBOOT_WAIT_SEC`(기본 600초) 상한에서
+실패한다.
+
+판정을 직접 본다.
+
+```bash
+cd /project
+P=$(grep -m1 '^DB_ROOT_PASSWORD=' env/root.env | cut -d= -f2-)
+docker compose exec -T db mariadb -uroot -p"$P" cloud_dr_manager -e \
+  "SELECT nID,sVerdict,bAccepted,sReason,sPreviousVMID,tDiff,dtAt
+     FROM vm_identity_event WHERE sVMID='<대상 vm_id>' ORDER BY nID;"
+```
+
+| 판정 | 뜻 |
+|------|------|
+| `restored` · `bAccepted=1` | 정상이다. 이 뒤에 작업이 닫힌다 |
+| `same` · `tDiff: []` | 지문이 하나도 안 달라졌다. **원본과 대상이 같은 골든 이미지에서 나온 경우다** |
+| `disk_clone` · `bAccepted=0` | `machine_uuid` 는 바뀌었는데 `instance_uuid` 를 비교하지 못했다. 대상에서 클라우드 메타데이터를 못 읽는다 |
+
+`same` 이 나오는 이유: `machine_uuid` 는 `/etc/machine-id` 이고 **이미지에 구워져 복제된다.**
+원본과 대상이 그 이미지를 공유하면 복구로 디스크가 바뀌어도 값이 안 바뀐다.
+
+지금은 복원 디스크가 들고 온 **원본의 `vm_id`** 를 보조 기준선으로 함께 보므로 이 경우도
+`restored` 가 난다. 그래도 `same` 이 나오면 둘을 본다.
+
+```sql
+SELECT sSourceVMID FROM migration WHERE nID = <작업 번호>;   -- 비어 있으면 보조 기준선을 못 쓴다
+```
+
+그리고 그 VM 의 `/opt/mig/agent/logs/agent.log` 에 `MISMATCH` 줄이 있는지 본다 — 없으면
+agent 가 복원본임을 신고하지 못한 것이다.
+
+**이미지를 만들 때 `/etc/machine-id` 를 비워 두면 이 부류가 생기지 않는다.**
+
+```bash
+truncate -s 0 /etc/machine-id        # 골든 이미지를 만들 때
+rm -f /etc/machine-id && systemd-machine-id-setup && reboot   # 이미 띄운 VM
+```
+
+### 관리 VM 을 다시 깔았을 때
+
+**원본·대상 VM 을 다시 등록해야 한다.** 설치를 되돌리면 DB 가 지워져 그 VM 들의 `vm_id` 가
+무효가 되는데, agent 는 `state/` 에 옛 `vm_id` 와 **명령 커서**를 계속 들고 있다.
+
+**주소가 그대로면 `enroll_agent.sh` 가 그것을 가릴 수 없다** — 관리 VM 의 DB 를 볼 수단이
+없기 때문이다. 그래서 운영자가 알려 준다.
+
+```bash
+sudo ./enroll_agent.sh <관리 VM IP> --reset-state
+```
+
+빠뜨리면 **등록이 성공으로 보이고 작업이 imaging 에서 멈춘다.** 오류가 안 난다.
+
+`--reset-state` 를 주면 `state/` 를 `state.old-site.<시각>` 으로 비켜 두고(지우지 않는다)
+새 `vm_id` 를 받는다. 끝에 「새로 받은 id 입니다」가 붙으면 제대로 된 것이다.
+
+**멈추는 원인이 둘이고 증상이 같다.** 둘 다 「오류 한 줄 없이 imaging 에서 멈춤」으로 나온다.
+
+| 남은 파일 | 왜 삼키나 |
+|------|------|
+| `state/inbox.json` | 옛 사이트의 **명령 커서**. 새 관리 VM 은 seq 1 부터 발행하는데 커서가 앞서 있으면 **MQ 가** 그 구간을 **배달 없이 implicit ack** 한다. 커서를 지웠으면(`after=0`) 이 경로는 안 생긴다 |
+| `state/seen.jsonl` | 끝낸 명령의 기록이고 **중복 제거 키가 `command_id`** 다. 관리 VM 을 다시 깔면 MQ 의 `vm_command.nID`(DB `mig_manager`)가 1 부터 다시 나오므로 **id 가 겹치는 새 명령을 「이미 했다」로 보고 실행 없이 ack** 한다. 이쪽은 MQ 가 아니라 **에이전트가 자기 journal 을 믿고 배달받은 뒤 다시 ack** 하는 것이다 — 커서는 앞선 구간만 삼키지만 이쪽은 **id 가 겹치는 동안 계속** 삼킨다 |
+
+**손으로 재지정하지 마라.** `state/` 안에서 파일을 골라 지우면 빠뜨린다 — 실제로
+`agent.conf` 를 직접 고쳐 주소만 바꾸고 `vm.json`·`identity.json` 을 지우면서
+**`inbox.json`·`seen.jsonl` 둘을 남겨** 위 두 경로에 함께 걸린 적이 있다(2026-12-06).
+도구를 못 쓰는 상황이면 **개별 파일이 아니라 `state/` 를 통째로 옮겨라.** 그래야 어느
+파일이 목록에 있었는지 외울 필요가 없다.
+
+`--reset-state` 가 하는 일이 정확히 그것이다(`deploy/site/enroll_agent.sh` 가 `state/` 를
+`mv` 로 비킨다) — 그래서 도구를 쓰면 둘을 따로 생각할 일이 없다.
 
 ## 되돌리기
 
