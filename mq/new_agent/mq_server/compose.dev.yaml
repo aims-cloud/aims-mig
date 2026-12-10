@@ -1,0 +1,142 @@
+# 개발용 일괄 기동 — db + MQ 서버 4개(migrate·api·rest-api·sweeper) + profile tools 의 mig-mq-cli (scripts/dev_up.sh 가 감싼다).
+#
+# 이 파일은 **개발·검증용**이다. 관리 VM 운영 구성은 /project/compose.yaml 과
+# deploy/ 에 있다.
+#
+# 2026-09-18 설계 변경으로 없어진 것: mig-mq-module-runner·tofu-prov(실행 주체가 rest-api 로
+# 이동), 볼륨 mig-storage·mig-modules·mig-mq-server-modules·mig-logs(쓰는 코드가 없다),
+# Kafka·kafka-connect(job 이벤트 CDC 폐기 — 커넥터는 휴면).
+#
+# 운영 구성과 다른 점(의도적)
+#   - db 를 여기서 직접 띄운다(깨끗한 mariadb:11). 운영은 루트 db 서비스를 쓴다.
+#   - mig-mq-api 를 127.0.0.1 의 높은 포트에 연다. 운영은 ${BIND_ADDR}:8000.
+#   - mig-mq-rest-api(54000)는 ports 를 두지 않는다. rest-api 컨테이너만 닿아야 한다.
+#
+# 사용법
+#   scripts/dev_up.sh up        # 이미지 빌드 → 기동 → 마이그레이션 → 관리자 키
+#   scripts/dev_up.sh ps | logs | down
+#
+# 직접 쓸 때는 반드시 -p 로 프로젝트 이름을 준다(다른 스택과 섞이지 않게):
+#   docker compose -f compose.dev.yaml --env-file .env.dev -p mig-mq-dev up -d
+
+x-mig-image: &mig-image ${MIG_SERVER_IMAGE:-mig-mq-server:dev}
+
+# 모든 mig 서비스가 공유하는 DB·비밀 설정. 경로 변수는 더 이상 없다(볼륨을 쓰지 않는다).
+x-mig-db-env: &mig-db-env
+  MIG_DB_HOST: db
+  MIG_DB_PORT: "3306"
+  MIG_DB_NAME: ${MIG_DB_NAME:-mig_manager}
+  MIG_DB_USER: ${MIG_DB_USER:-mig_api}
+  MIG_DB_PASSWORD: ${MIG_DB_PASSWORD:?MIG_DB_PASSWORD 를 env 파일에 설정하세요}
+  MIG_SECRET_KEY: ${MIG_SECRET_KEY:?MIG_SECRET_KEY 를 env 파일에 설정하세요 (base64 32바이트)}
+  MIG_ENV: ${MIG_ENV:-development}
+  MIG_LOG_LEVEL: ${MIG_LOG_LEVEL:-INFO}
+
+services:
+  db:
+    image: mariadb:11
+    environment:
+      MARIADB_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:-devroot}
+      MARIADB_DATABASE: ${MIG_DB_NAME:-mig_manager}
+      MARIADB_USER: ${MIG_DB_USER:-mig_api}
+      MARIADB_PASSWORD: ${MIG_DB_PASSWORD:?MIG_DB_PASSWORD 를 env 파일에 설정하세요}
+    # ports 없음: compose 내부 네트워크에서만 쓴다
+    volumes:
+      - db-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  # 1회성. Exited (0) 이 정상이다. 나머지 서비스는 이게 끝난 뒤에 시작한다.
+  mig-mq-migrate:
+    image: *mig-image
+    # command 가 아니라 entrypoint 로 역할을 고정한다. 그래야 1회성 실행에 인자를 덧붙일 수 있다:
+    #   docker compose run --rm mig-mq-migrate --status
+    entrypoint: ["/usr/local/bin/mig-entrypoint", "migrate"]
+    environment:
+      <<: *mig-db-env
+      # DDL 권한이 필요한 유일한 역할. 계정을 나누면 여기에 MIG_MIGRATE_DB_* 를 준다.
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+  # VM 이 명령을 가져가는 공개 API. /agent/v1 만 제공한다.
+  mig-mq-api:
+    image: *mig-image
+    command: ["api", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      <<: *mig-db-env
+    ports:
+      - "127.0.0.1:${MIG_DEV_API_PORT:-18000}:8000"
+    depends_on:
+      mig-mq-migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "mig-healthcheck", "--quiet", "http://127.0.0.1:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+    stop_signal: SIGTERM
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  # rest-api 전용 리스너. /api/v1 만 제공하고 호스트 포트로는 게시하지 않는다.
+  mig-mq-rest-api:
+    image: *mig-image
+    command: ["rest-api"]
+    environment:
+      <<: *mig-db-env
+      # 다른 컨테이너(rest-api)가 닿아야 하므로 0.0.0.0.
+      MIG_INTERNAL_API_HOST: 0.0.0.0
+      MIG_INTERNAL_API_PORT: "54000"
+    # ports 없음
+    depends_on:
+      mig-mq-migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "mig-healthcheck", "--quiet", "http://127.0.0.1:54000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+    stop_signal: SIGTERM
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  # redeliver · expire · report_retry · cleanup
+  mig-mq-sweeper:
+    image: *mig-image
+    command: ["sweeper"]
+    environment:
+      <<: *mig-db-env
+      # rest-api 가 아직 없으면 비워 둔다. 보고 행은 pending 으로 쌓이고
+      # cleanup 의 보존 기간이 상한 역할을 한다.
+      MIG_RESTAPI_URL: ${MIG_RESTAPI_URL:-}
+      MIG_RESTAPI_TOKEN: ${MIG_RESTAPI_TOKEN:-}
+    depends_on:
+      mig-mq-migrate:
+        condition: service_completed_successfully
+    stop_signal: SIGTERM
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  # `docker compose run --rm mig-mq-cli create-api-key --role admin --name ops-admin --bootstrap`
+  # 평소에는 뜨지 않는다(profiles).
+  mig-mq-cli:
+    image: *mig-image
+    entrypoint: ["/usr/local/bin/mig-entrypoint", "cli"]
+    environment:
+      <<: *mig-db-env
+    depends_on:
+      db:
+        condition: service_healthy
+    profiles: ["tools"]
+    restart: "no"
+
+volumes:
+  db-data:
