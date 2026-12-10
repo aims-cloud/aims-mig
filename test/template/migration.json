@@ -1,0 +1,85 @@
+{
+  "_설명": [
+    "POST /api/v1/migrations 의 본문 틀이다. migrate_full.sh 가 두 겹 골뱅이로 감싼",
+    "자리표시자를 채워 out/<작업이름>/request.json 으로 만들어 보낸다.",
+    "",
+    "직접 고쳐 쓰고 싶으면 이 파일을 복사해 손으로 채운 뒤",
+    "  ./migrate_full.sh --body 내가_만든.json",
+    "로 그 파일을 그대로 보낼 수 있다. 그때는 자리 채우기를 하지 않는다.",
+    "",
+    "backup.backup 과 targets[].recovery.recovery 의 두 배열은 원본 VM 의 파티션",
+    "구성에서 자동으로 만들어진다(GET /servers/<id> 의 partitions). 손으로 적지",
+    "않는다 - recovery_device 를 잘못 적는 것이 이 요청에서 가장 흔한 실수다.",
+    "",
+    "밑줄로 시작하는 키는 보내기 전에 지워진다. 설명을 남겨 두려고 넣었다.",
+    "그 설명 안에 자리표시자를 그대로 쓰면 치환이 글 속에서 일어나 JSON 이",
+    "깨진다 - 그래서 여기서는 이름을 직접 적지 않는다."
+  ],
+
+  "source_vm_id": "@@SOURCE@@",
+  "platform_id": @@PLATFORM@@,
+  "repository_id": @@REPO@@,
+
+  "targets": [
+    {
+      "name": "@@TARGET_NAME@@",
+      "flavor": "@@FLAVOR@@",
+      "image": "@@IMAGE@@",
+      "network": "@@NETWORK@@",
+      "security_group": "@@SECURITY_GROUP@@",
+      "availability_zone": "@@AVAILABILITY_ZONE@@",
+      "config_drive": true,
+
+      "recovery": {
+        "version": 2,
+        "operation": "recovery",
+        "info": [
+          {
+            "job_name": "@@JOB@@rc",
+            "backup_job_name": "@@JOB@@",
+            "system_name": "source",
+            "target_system_name": "@@TARGET_NAME@@"
+          }
+        ],
+        "repository": [
+          {
+            "repository_type": "@@REPO_TYPE@@",
+            "repository_path": "@@REPO_PATH@@",
+            "repository_mount_path": "@@REPO_MOUNT_PATH@@",
+            "system_directory": true,
+            "job_directory": true
+          }
+        ],
+        "recovery_option": [
+          {
+            "kernel_version": "",
+            "update_kernel": "none",
+            "post_recovery_action": "reboot"
+          }
+        ],
+        "recovery": @@RECOVERY_ITEMS@@
+      }
+    }
+  ],
+
+  "backup": {
+    "version": 2,
+    "operation": "backup",
+    "info": [
+      {
+        "job_name": "@@JOB@@",
+        "system_name": "source"
+      }
+    ],
+    "repository": [
+      {
+        "repository_type": "@@REPO_TYPE@@",
+        "repository_path": "@@REPO_PATH@@",
+        "repository_mount_path": "@@REPO_MOUNT_PATH@@",
+        "system_directory": true,
+        "job_directory": true
+      }
+    ],
+    "backup": @@BACKUP_ITEMS@@
+  }
+}

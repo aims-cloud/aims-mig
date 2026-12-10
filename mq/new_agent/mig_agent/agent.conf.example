@@ -1,0 +1,309 @@
+# mig-agent 설정 (/opt/mig/agent/agent.conf, 0640)
+#
+# 형식: key = value 한 줄에 하나. '#' 또는 ';' 로 시작하는 줄은 주석.
+# 모든 키는 환경변수 MIG_<대문자 키> 로 덮어쓸 수 있다 (예: MIG_COMMAND_URL).
+#
+# 비밀은 이 파일에 두지 않는다. 토큰은 state/token (0600) 이며 여기에는
+# 경로만 적는다. token·password·secret 같은 키가 보이면 agent 는 시작을
+# 거부한다.
+
+# 설치 루트. 아래 state/·work/·logs/ 가 모두 이 아래에 생긴다.
+root_dir = /opt/mig/agent
+
+# 명령을 받아오는 MQ 서버. "/agent/v1/inbox" 가 뒤에 붙는다.
+command_url = http://127.0.0.1:8000
+
+# 보고를 보내는 rest-api. 등록(V4)과 보고(V6)가 모두 이 주소를 쓴다.
+# 비워 두면 등록을 할 수 없다 - 그때는 아래 vm_id 를 직접 적는다.
+report_url =
+
+# 이 VM 의 id 가 들어 있는 파일. {"vm_id": "..."} 형식의 JSON 또는 id 한 줄.
+# 등록(V4)에 성공하면 agent 가 여기에 써 넣는다.
+vm_id_file = /opt/mig/agent/state/vm.json
+
+# 수동 설치용. 값이 있으면 등록도 신원 자가검사도 하지 않고 이 id 를 쓴다
+# (vm_id 획득 순서 ④ - 계획서 §2.6).
+#vm_id =
+
+# long-poll 대기 시간(초). 서버 상한(기본 30)을 넘기면 서버가 잘라서 쓴다.
+poll_wait_sec = 30
+
+# 한 번에 받아올 명령 최대 개수 (1..100).
+inbox_limit = 16
+
+# ---------------------------------------------------------------------------
+# 신원 (증분 V4, 계획서 §2.6 · §5.5)
+# ---------------------------------------------------------------------------
+
+# 기동 시 신원 자가검사. state/identity.json 과 현재 machine-id·DMI UUID·
+# 메타데이터·hostname 을 대조해 하나라도 다르면 state 를 state.orphan.<시각>/
+# 으로 격리하고 vm_id 를 버린 뒤 재등록한다. 복원본이 원본의 명령을 가져가는
+# 것을 막는 유일한 수단이므로 끄지 않는 것이 기본이다.
+identity_check = on
+
+# vm_id 획득 ②: OpenStack 메타데이터 서비스. 비워 두면 건너뛴다.
+metadata_url = http://169.254.169.254/openstack/latest/meta_data.json
+
+# 메타데이터 요청 제한 시간(초). 짧게 둔다 - 메타데이터가 없는 VM 에서는
+# 실패가 정상이고, 여기서 오래 기다리면 부팅이 그만큼 늦어진다.
+metadata_timeout_sec = 2
+
+# vm_id 획득 ③: 이미 마운트된 config-drive 의 meta_data.json 후보들(쉼표 구분).
+# agent 는 마운트하지 않는다(셸을 거치지 않기 때문).
+config_drive_paths = /mnt/config/openstack/latest/meta_data.json,/media/configdrive/openstack/latest/meta_data.json,/mnt/config-2/openstack/latest/meta_data.json,/config-drive/openstack/latest/meta_data.json
+
+# 신원 자가검사가 읽는 파일. 읽을 수 없으면 "모름"으로 두고 판정에서 뺀다
+# (/etc/machine-id 가 비어 있는 이미지가 있고, DMI UUID 는 보통 0400 root 다).
+machine_id_file = /etc/machine-id
+product_uuid_file = /sys/class/dmi/id/product_uuid
+
+# 등록 요청 경로. report_url 뒤에 붙는다(REST_API_ENDPOINTS.md §3.3).
+# 등록 응답이 이 VM 의 장기 토큰을 발급하며 agent 가 token_file 에 저장한다.
+# {request}·{seq}·{hostname} 치환을 쓸 수 있다.
+register_path = /report/v1/register
+
+# ---------------------------------------------------------------------------
+# 포터블 프로그램 (증분 V5, 계획서 §5)
+# ---------------------------------------------------------------------------
+
+# 명령 kind -> 프로그램 매핑. 프로그램은 bin/portable/ 아래에만 둘 수 있고,
+# 실행 전에 bin/MANIFEST.sha256 과 해시를 대조한다.
+programs_file = /opt/mig/agent/programs.conf
+
+# 진행률 발신 주체: agent | program | both  (계획서 D-C)
+#   program|both 일 때만 프로그램에 MIG_REPORT_URL 을 넣어 준다.
+#   어느 값이든 시작·완료·실패·중단은 언제나 agent 가 보낸다.
+progress_source = agent
+
+# agent 가 진행률을 어디서 읽는가: file($MIG_PROGRESS_FILE) | stdout(NDJSON) | both
+#
+# **stdout 이 기본이다.** 우리가 실제로 돌리는 포터블 프로그램(ZConLinuxCloudAgent)은
+# 진행률을 stdout 에 JSON Lines 로 낸다(PORTABLE_BACKUP_FACTS.md §6.5). file 로 두면
+# 백업은 정상으로 끝나는데 **진행률이 한 건도 안 올라간다** — 2026-09-28 실사용 시험에서
+# 실제로 그렇게 됐다(1분 46초 동안 0건). 파일로 진행률을 쓰는 프로그램을 붙일 때만 바꾼다.
+progress_mode = stdout
+
+# 진행률을 읽는 주기(초). 전송 주기는 아래 progress_send_interval_sec 이다.
+progress_interval_sec = 1
+
+# stdout NDJSON 에서 **어느 줄이 진행률인가**. 프로그램이 로그 줄에도 percent 를
+# 붙이면 그 값이 마지막 진행률이 되어 42% 가 1% 로 떨어진다(실측: ZConLinuxCloudAgent
+# 는 log 줄마다 percent:1 을 찍는다 - PORTABLE_BACKUP_FACTS.md §2).
+# 비워 두면 파싱되는 모든 줄을 진행률로 본다.
+#
+# ZConLinuxCloudAgent v2 는 **모든 줄에 percent 를 붙이고 대부분이 0** 이다 - 마지막
+# "backup command completed" 줄마저 percent 0 이라, 거르지 않으면 100% 로 끝난 작업이
+# 0% 로 보고된다. 실제 값이 있는 줄은 event 가 monit·summary 인 것들이다(실측).
+#
+# **그래서 `log` 를 뺐다가 2026-09-30 에 되돌렸다 - 그 이유가 없어졌기 때문이다.**
+# 위 문단이 걱정한 "0% 로 보고된다" 는 b8 의 클램프가 막는다(한 실행 안에서 퍼센트가
+# 내려가지 않는다). 그리고 `log` 를 빼 두면 **백업 구간에 문장이 하나도 오지 않는다** -
+# 이 프로그램은 백업에서 출력을 둘로 쪼개기 때문이다(실측, 43,755바이트 stdout):
+#
+#   event=monit    95줄   percent 있음 · message 전부 ""
+#   event=log     107줄   percent = 0  · message 있음
+#
+# 즉 퍼센트를 싣는 줄에는 문장이 없고, 문장을 싣는 줄은 퍼센트가 0 이다. 복구에서는
+# monit 이 둘을 같이 실어서 문장이 보였고, 그래서 **복구는 되고 백업은 안 되는 것처럼**
+# 보였다. `log` 를 넣으면 클램프가 퍼센트를 지키고 문장만 들어온다.
+#
+# **거르는 쪽으로 되돌리려면 b8 의 클램프도 함께 봐라** - 둘은 같은 벤더 특성을 막는다.
+progress_event_key = event
+progress_event_values = monit, summary, log
+
+# 프로그램이 **스스로 말한 실패**를 읽는다. 실패하고도 종료코드 0 으로 끝나는
+# 프로그램이 있어서(같은 문서 §3), 종료코드만 믿으면 하지도 않은 백업이 성공으로
+# 기록된다. 그 사실을 알아차리는 것은 복구할 때다.
+#
+# 한 쌍으로 모자라면 program_failure_when 에 "키=값" 을 여러 개 적는다. 어느 하나라도
+# 맞으면 실패다. ZConLinuxCloudAgent v2(build 5005)는 **두 자리에 다르게 적는다**:
+#   엔진 실패        {"type":"failed", ..., "message":"backup command failed"}
+#   명령 단계 오류   {"event":"command","status":"ERROR","message":"..."}
+# 그래서 둘 다 적어야 한다(실측 2026-09-22):
+program_failure_key = 
+program_failure_values = 
+program_failure_when = type=failed, status=ERROR
+
+# 진행률 정지 워치독(초). 0 이면 끈다(기본). 켜면 그 시간 동안 진행률이
+# 바뀌지 않은 프로그램을 프로세스 그룹째 종료하고 실패로 판정한다.
+progress_stall_timeout_sec = 0
+
+# 마운트 지점 길이 상한. 벤더 포터블 프로그램이 mount_point 를 **29자에서 잘라
+# 읽는** 결함이 있어(BUG_portable_mountpoint_truncation.md), 잘린 경로가 실재하면
+# 요청과 다른 디렉토리를 백업하고 **성공으로 보고한다**. 그래서 agent 는 그런 명령을
+# 실행하기 전에 거부한다(fail, reason=mount_point_too_long).
+#   - rest-api 도 발행 쪽에서 같은 검사를 한다. 여기 검사는 MQ 로 직접 들어오는
+#     명령(운영자 도구·수동 재발행)까지 막는 두 번째 자물쇠다.
+#   - 벤더가 고치면 0 으로 꺼라. 값을 올리는 것도 같은 방법이다.
+mount_point_max = 29
+
+# 취소할 때 SIGTERM 뒤 SIGKILL 까지 기다리는 시간(초).
+program_kill_grace_sec = 10
+
+# work/<command_id>/stdout.log·stderr.log 한 파일 크기와 보관 개수
+# (기본 64MiB x 2 = 파일당 최대 128MiB).
+program_log_max_bytes = 67108864
+program_log_keep = 2
+
+# ---------------------------------------------------------------------------
+# rest-api 보고 (증분 V6, REST_API_ENDPOINTS.md §3.3)
+# ---------------------------------------------------------------------------
+
+# 생애주기 이벤트(시작·완료·실패·중단) 경로. 즉시 1건씩 보낸다.
+# {command_id}·{vm_id}·{seq}·{request}·{type}·{key} 를 치환한다.
+report_path = /report/v1/jobs/{command_id}/events
+
+# 진행률 경로. 여러 건을 배열로 보내므로 경로에 command_id 가 없고
+# 각 항목 안에 들어간다.
+report_progress_path = /report/v1/jobs/progress
+
+# recovery 재부팅 뒤 "다시 떴다" 를 알리는 경로. 등록과는 다른 호출이다.
+report_ready_path = /report/v1/ready
+
+# 진행률 전송 주기(초)와 무변화 keepalive(초). keepalive 는 값이 안 바뀌어도 이
+# 주기로 한 번은 보내 "멈춘 작업" 과 "죽은 VM" 을 구분할 수 있게 한다. 0 이면 끈다.
+#
+# **b18 부터 1초다. 그 전에는 5초였다.** 5초로 묶은 이유는 받는 쪽이 느렸기 때문이다 —
+# 당시 항목당 왕복이 5회라 200줄 배치면 1,000회였다. 지금은 왕복이 5~6회이고
+# 요청 처리가 중앙값 6ms 다(2026-10-06 실측, 56개 요청: 최소 3 · 최대 7097ms).
+# 그 근거가 사라졌다.
+#
+# 1초로 내려서 얻는 것 둘:
+#   · 화면이 5초 뭉치가 아니라 줄 단위로 흐른다 — DB 에 쌓인 것을 바로 본다
+#   · **유실이 줄어든다.** 한 번 끊길 때 날아가는 줄이 5줄 → 1줄
+# 요청 수는 백업 4분에 53회 → 265회로 늘지만 6ms × 265 = 1.6초다.
+progress_send_interval_sec = 1
+
+# 돌고 있는 명령에 취소가 왔는지 몇 초마다 보는가. 0 이면 보지 않는다.
+#
+# **왜 필요한가.** 명령은 직렬로 돈다 — 백업이 도는 동안은 다음 명령을 집어가지
+# 않으므로, 취소가 큐에 들어와도 백업이 끝난 뒤에 받는다. 그래서 프로그램이 도는
+# 동안 따로 본다. 보는 길은 `GET /agent/v1/inbox/peek` 이고 **아무것도 바꾸지 않는다**
+# (`/inbox` 를 폴링하면 전달 횟수가 올라가 큐의 명령이 죽는다).
+#
+# 10초면 운영자가 느끼는 지연의 대부분이 이 값이다 — 벤더 취소 자체는 1~2초에 듣는다.
+# 30분 백업 한 건에 읽기 질의 180번이고 전부 가벼운 SELECT 다.
+cancel_poll_interval_sec = 10
+progress_keepalive_sec = 30
+
+# 한 명령의 줄을 전송 사이에 메모리에 몇 개까지 들고 있을지, 그리고 한 요청에
+# 몇 건까지 실을지.
+#
+# b11 부터 진행률 보고는 벤더가 찍은 줄을 원문(`raw`)으로 함께 싣는다. 그 전에는
+# 명령당 최신 1건만 두고 나머지를 버렸는데, 보고가 퍼센트뿐일 때는 맞았다
+# (앞 값은 같은 사실의 낡은 판본이다). 줄마다 문장이 실리면 틀린다 — 버리는
+# 것이 "그때 무엇을 하고 있었는가" 자체다.
+#
+# 그래도 진행률은 여전히 유실 허용이고 내구 큐(outbox)에는 넣지 않는다.
+# stdout 을 쏟아내는 프로그램이 started·done·failed 와 디스크를 다투면 안 된다.
+# 상한을 넘으면 **가장 오래된 줄**을 버린다 — 지금 퍼센트는 마지막 줄에서 읽으므로
+# 그쪽을 지키는 것이 싸다. 받는 쪽은 이 표를 전문이 아니라 표본으로 다룬다.
+#
+# progress_batch_max 의 상한은 rest-api 의 배치 제한(500)이다. 그보다 크게 잡으면
+# 422 를 받고 **그 요청의 전부**를 잃는다. 실측 백업 한 번이 5분에 210줄이라
+# 5초 주기에서 한 배치는 네댓 줄이고 둘 다 평소에는 닿지 않는다.
+progress_queue_max = 512
+progress_batch_max = 200
+
+# 프로그램이 stderr 에 쓴 줄을 rest-api 로 보낼지. b16 부터.
+#
+# 끄면 stderr 는 work/<명령>/stderr.log 에만 남고 **바이트 수만** 보고된다 — b15 까지의
+# 동작이다. 그러면 벤더가 에러를 stderr 로만 뱉고 죽을 때 화면에 `exit status N` 만
+# 남고 내용은 그 VM 에 들어가야 보인다.
+#
+# 보낼 때 **퍼센트·단계는 싣지 않는다.** stderr 한 줄은 작업의 현재 상태가 아니고,
+# percent 0 을 함께 보내면 올라간 값을 뒤로 끌어내린다. 받는 쪽은 stream="stderr" 를
+# 보고 이력에만 남긴다.
+stderr_report = true
+
+# JSON 이 아닌 stdout 줄을 텍스트로 보낼지. b18 부터.
+#
+# **벤더가 모드마다 출력 형식을 바꾼다**(2026-10-06 실측). `backup`·`recovery` 는
+# NDJSON 을 쓰는데 `recoveryready`·`setupbootdisk` 는 **평문**을 쓴다. 진행률 파서는
+# `{` 로 시작하지 않는 줄을 버리므로, 그 두 명령의 출력 152줄이 화면에 한 줄도
+# 안 나왔다 — 그 안에 `recoveryready` 가 **2초마다** 내는 복사 진행률이 있었다:
+#
+#   [root] update progress 21% (374.6 MB / 1.68 GB)
+#
+# 그래서 진행률 문서가 아닌 줄도 텍스트로 보낸다. `raw` 에 그 줄을, `message` 에
+# 같은 문장을 싣고 **퍼센트와 단계는 싣지 않는다** — 그 줄은 그 값들에 대해
+# 아무 말도 하지 않으며, 0 을 보내면 올라간 퍼센트를 뒤로 끈다.
+#
+# **설정으로 일부러 거른 event(progress_event_values)는 텍스트로도 보내지 않는다** —
+# 돌려보내면 그 설정이 아무 효과도 없어진다.
+stdout_text_report = true
+
+# stderr 를 명령당 몇 줄까지 메모리에 들고 있을지. **stdout 큐와 따로 둔다** —
+# 상한 초과 시 오래된 것부터 버리는데, stderr 가 중요한 순간은 정확히 stdout 이
+# 가장 많이 쏟아지는 때다. 한 큐에 섞으면 그때 에러 줄이 먼저 밀려난다.
+# 실측으로 stderr 는 평소 0 바이트이므로, 이 큐가 차는 것은 이미 뭔가 잘못된 때이고
+# 그때는 **앞쪽 줄**이 더 값지다.
+progress_stderr_queue_max = 128
+
+# 명령이 끝날 때 그 명령의 로그 파일을 통째로 올릴지. b17 부터.
+#
+# **진행률 스트리밍과 다른 층이다.** 그쪽은 유실을 허용하고(응답에 sampled: true 가
+# 박혀 있다) 화면용이다. 이쪽은 파일을 통째로 올려 **완전성을 표시해 보관**한다 —
+# 원본 바이트 수·저장 바이트 수·원본 해시가 함께 간다. 둘 중 하나만으로 "모든 로그"
+# 를 달성하려 하면 **표는 채워지는데 완전성은 보장되지 않는 상태**가 된다.
+#
+# 내구 경로다(state/outbox.jsonl). 퍼센트는 끊긴 사이에 낡아 버리지만 로그 파일은
+# 낡지 않으므로 기다렸다 보낸다. **outbox 가 그만큼 커진다** — 한 파일이 base64 로
+# 33% 늘어난 채 한 줄에 들어간다.
+#
+# **0바이트 파일도 올린다.** "프로그램이 아무것도 안 썼다" 와 "우리가 안 보냈다" 는
+# 받는 쪽에서 똑같이 보이는데(행이 없으면 가를 수 없다), 그 구분이 stderr 경로가
+# 도는지 아닌지를 말해 준다.
+output_upload = true
+
+# 한 파일의 상한. **받는 쪽 상한과 같아야 한다**(8MB) — 더 크게 잡으면 서버가 자르고,
+# 그러면 우리가 보낸 바이트 수가 저장된 것과 달라져 완전성 표시가 거짓이 된다.
+# 넘치면 **앞쪽**을 보낸다. 프로그램은 할 일을 하기 전에 말하므로 시작이 실패를
+# 설명하고, 잘린 실행의 뒷부분은 대개 퍼센트가 올라가는 것뿐이다.
+output_max_bytes = 8388608
+
+# 보고 1건의 제한 시간(초)과 재시도 백오프 상한(초).
+report_timeout_sec = 15
+report_retry_max_sec = 60
+
+# 못 보낸 보고는 state/outbox.jsonl 에 쌓인다. 그 상한(건수)과 보관 기간(일).
+# 상한을 넘으면 가장 오래된 것부터 버리고 로그에 남긴다. 보관 기간이 지난
+# 보고도 버린다 - rest-api 가 영영 받지 못한다는 뜻이므로 로그를 확인한다.
+outbox_max_events = 1000
+report_retention_days = 7
+
+# ---------------------------------------------------------------------------
+# 서버 정보 수집 (증분 V11)
+# ---------------------------------------------------------------------------
+
+# 이 VM 이 무엇인지(OS·커널·CPU·메모리·하드웨어·디스크·파티션·네트워크)를
+# 수집해 rest-api 로 보낸다. 플랫폼의 server_basic / server_disk /
+# server_partition / server_network 를 채우는 값이다.
+#
+# 설치 후 첫 기동에서 한 번 보내고, 그 뒤로는 **값이 실제로 바뀌었을 때만**
+# 보낸다(부팅마다 같은 행을 다시 쓰지 않는다). 수집은 /proc 과 /sys 파일
+# 읽기뿐이라 외부 명령을 쓰지 않는다.
+inventory = on
+
+# 변경 여부를 다시 확인하는 주기(초). 바뀐 게 없어도 이 주기가 지나면 한 번은
+# 보내 마지막 갱신 시각을 새로 쓴다. 0 이면 기동 시 1회만 보낸다.
+inventory_interval_sec = 86400
+
+# 보내는 경로.
+report_resources_path = /report/v1/resources
+
+# ---------------------------------------------------------------------------
+# 보관·로그·토큰
+# ---------------------------------------------------------------------------
+
+# work/<command_id>/ 와 state/seen.jsonl 보관 기간(일).
+work_retention_days = 7
+
+# debug | info | warn | error
+log_level = info
+log_file = /opt/mig/agent/logs/agent.log
+
+# 토큰 경로(값이 아니라 경로다). 등록 전에는 1회용 mig_token 이 들어 있고,
+# 등록에 성공하면 rest-api 가 발급한 이 VM 전용 장기 토큰으로 바뀐다.
+# 모든 보고는 이 토큰을 Authorization: Bearer 로 싣는다.
+token_file = /opt/mig/agent/state/token

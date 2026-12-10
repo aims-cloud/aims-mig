@@ -1,0 +1,680 @@
+# 개발용 구성: 소스를 bind mount 하고 tsx watch 로 실행 (코드 수정 시 자동 재시작)
+# 모든 서비스는 기본 네트워크를 공유하므로 서비스 이름(db, rabbitmq, api)으로 서로 접근한다.
+# 운영 배포용 구성은 deploy/ 참고.
+#
+# 관리 VM 구성: db 옆에 Kafka 브로커(kafka) · kafka-connect(Debezium) · 커넥터 등록(cdc-init)이 있지만
+#       **기본 `up` 으로는 뜨지 않는다** — 셋 다 compose profile `cdc` 에 들어 있다 (아래 "CDC" 절 참고).
+#       Kafka 는 compose 내부 네트워크 전용(호스트 포트 없음). kafka-connect REST 만 127.0.0.1 에 연다.
+#
+# 구조: db 컨테이너 하나에 rest-api 용(API_DB_NAME=cloud_dr_manager)과 MQ 서버 용
+#       (MQ_DB_NAME=mig_manager) DB 가 함께 있고, api / mq 컨테이너가 각자의 DB 에 붙는다.
+#       계정은 두 DB 를 통합 관리하는 DB_USER(mig_api) 하나 + MQ 서버 역할별 계정
+#       (mig_migrate · mig_worker · mig_readonly)과 CDC 계정(mig_cdc) — db/init/90-users.sh.
+
+x-db-env: &db-env
+  DB_HOST: db
+  DB_PORT: 3306
+  DB_USER: ${DB_USER}
+  DB_PASSWORD: ${DB_PASSWORD}
+
+x-mq-env: &mq-env
+  AMQP_URL: amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@rabbitmq:5672
+  QUEUE_NAME: ${QUEUE_NAME}
+
+# 스키마는 db 볼륨 최초 생성 시 db/init 이 만든다. 별도 마이그레이션 단계가 없으므로
+# api / mq 는 db 가 healthy 해지면 바로 시작한다.
+# (MQ 서버 DB(MQ_DB_NAME)의 테이블만은 예외다 — mig-mq-migrate 가 만든다. 아래 MQ 서버 블록 참고)
+x-app-depends: &app-depends
+  db:
+    condition: service_healthy
+  rabbitmq:
+    condition: service_healthy
+
+# ============================================================================
+# MQ 서버 (mig-mq-*)
+# 참조 구현: mq/new_agent/mq_server/compose.dev.yaml
+#
+# 2026-09-18 설계 변경으로 MQ 서버는 **명령 대기열 하나**다. 이름 전면 변경(mig 규칙)과 함께
+# 아래가 없어졌다 (RESTRUCTURE_PLAN §2.1·§6):
+#   - 서비스 zm-module-runner · zm-provisioner → 실행 주체가 rest-api 로 이동(api/tofu-prov)
+#   - 볼륨 zm-storage · zm-modules · zm-server-modules · zm-logs → 쓰는 코드가 없다
+#   - runner 토큰 compose secret 2개 → runner 가 없다
+#   - 경로 환경변수(MIG_STORAGE_ROOT 등) → 설정하면 기동이 거부된다(env.example 머리말)
+#
+# 이미지는 compose 가 빌드하지 않는다. build_image.sh 가 버전·소스 해시(src_sha256)를 빌드
+# 인자로 박아 넣는데 compose 의 build: 로는 그 값을 넘길 수 없고, 해시가 unknown 인 이미지는
+# 배포하지 않기로 했다.
+#   cd mq/new_agent/mq_server && scripts/build_image.sh      # mig-mq-server:<VERSION>-b<BUILD>
+# 태그가 아래 기본값과 다르면 .env 의 MIG_SERVER_IMAGE 로 지정한다.
+# (tofu-prov 이미지는 rest-api 가 직접 실행한다 — 이 compose 에 서비스가 없다.)
+# ============================================================================
+x-mig-image: &mig-image ${MIG_SERVER_IMAGE:-mig-mq-server:2.0.0-b1}
+
+# 모든 mig-mq 서비스의 공통 설정. 경로 변수는 더 이상 없다(볼륨을 쓰지 않는다 — DB 만 쓴다).
+# DB 이름·계정은 루트의 기존 변수를 그대로 쓴다(MQ_DB_NAME=mig_manager, DB_USER=mig_api).
+x-mig-db-env: &mig-db-env
+  MIG_DB_HOST: db
+  MIG_DB_PORT: "3306"
+  MIG_DB_NAME: ${MQ_DB_NAME}
+  MIG_DB_USER: ${DB_USER}
+  MIG_DB_PASSWORD: ${DB_PASSWORD}
+  # base64 32바이트. 값 파일(MIG_SECRET_KEY_FILE)을 쓰지 않는 이유: compose secrets(비-swarm)는
+  # 호스트 파일의 권한을 그대로 보여 주는데 setup_secrets.sh 가 만드는 secrets/mig_secret_key 는
+  # 0600 이라 컨테이너 사용자(uid 10001)가 읽지 못한다. 값으로 넘긴다.
+  # 지금 스키마에는 이 키로 암호화하는 컬럼이 없다(env.example [공통] 절) — 배포 계약으로 남겨 둔다.
+  MIG_SECRET_KEY: ${MIG_SECRET_KEY:?MIG_SECRET_KEY 를 .env 에 설정 (.env.example 참고)}
+  MIG_ENV: ${MIG_ENV:-development} # 루트 compose 는 개발용이다. 운영은 production
+  MIG_LOG_LEVEL: ${MIG_LOG_LEVEL:-INFO}
+
+services:
+  api:
+    build:
+      context: ./api
+      target: dev
+    init: true
+    environment:
+      <<: [*db-env, *mq-env]
+      DB_NAME: ${API_DB_NAME}
+      PORT: 3000
+      # rest-api 의 조정 가능한 설정. 여기 적지 않으면 컨테이너에 **아예 닿지 않는다** —
+      # environment 는 명시 목록이라 호스트 env 가 자동으로 흘러들지 않는다.
+      #
+      # **아래 숫자 변수들이 코드와 같은 기본값을 중복해 들고 있는 것은 역사적 이유다.**
+      # 예전 `config.ts` 는 `Number(process.env.X ?? 기본값)` 으로 읽어서 빈 문자열이 `??` 를
+      # 통과하고 `Number('')` 가 0 이 됐다 — 토큰 수명 0, 스위퍼 정지가 조용히 일어났다. 그래서
+      # 값을 여기 박아 두었다.
+      #
+      # **지금은 아니다**(2026-09-29 확인): `envNum`·`envEnum`·`envStr` 이 모두
+      # `v.trim() === ''` 를 미설정으로 보고 코드 기본값을 쓴다(`config.ts` 의 세 함수).
+      # 그래서 새 변수는 `${VAR:-}` 로 비워 넘기는 것이 맞다 — **기본값을 코드 한 곳에만** 두면
+      # 나중에 코드를 고쳐도 compose 가 옛 값으로 덮어쓰지 않는다.
+      #
+      # 아래 박혀 있는 값들은 지금 코드 기본값과 같아서 해롭지 않지만 **두 곳을 함께 봐야 하는
+      # 부담은 남아 있다.** 값을 바꿀 일이 생기면 그 항목을 `${VAR:-}` 로 비우고 코드만 고치는
+      # 편이 낫다.
+      #
+      # 보고면 (api/src/config.ts 의 report 절)
+      REPORT_VM_TOKEN_TTL_SEC: ${REPORT_VM_TOKEN_TTL_SEC:-2592000} # VM 장기 토큰 수명 30일
+      REPORT_REREGISTER_GRACE_SEC: ${REPORT_REREGISTER_GRACE_SEC:-7776000} # 폐기 토큰 재등록 유예 90일
+      REPORT_PROGRESS_BATCH_MAX: ${REPORT_PROGRESS_BATCH_MAX:-500} # 진행률 배치 1회 상한
+      REPORT_DEDUP_RETENTION_DAYS: ${REPORT_DEDUP_RETENTION_DAYS:-7} # report_dedup 보관
+      REPORT_DEDUP_SWEEP_INTERVAL_SEC: ${REPORT_DEDUP_SWEEP_INTERVAL_SEC:-3600} # 0 이면 청소하지 않는다
+      # migration_progress_log(진행률 보고 이력) 보관. 위 report_dedup 셋과 같은 모양이다.
+      # **2026-10-02 에 이 세 줄이 없어서 env 에 값을 넣어도 안 바뀌는 구간이 있었다** —
+      # 이 목록은 허용 목록이라 적지 않은 변수는 컨테이너에 아예 없고, 코드 기본값으로 조용히
+      # 떨어진다(`api/src/config.ts` 의 envNum 기본값). REPORT_* 를 더할 때마다 같은 자리다.
+      # **0 = 영구 보관.** 2026-10-06 에 7일에서 바꿨다 — 한 마이그레이션의 로그를
+      # 전부 DB 에 남기기로 했고 이 표도 그 일부가 됐다. **코드 기본값도 0 이지만 여기 명시한다**
+      # — 전에 이 줄이 `7` 을 주고 있어서 코드 기본값을 바꿔도 여전히 7일 뒤 지워졌다(실측).
+      # 주의: 이 표는 **표본**이다(큐 상한에서 오래된 줄을 버리고 5초 간격 표본이며 끊긴 배치는
+      # 메모리 큐라 사라진다). 영구가 되면 "7일 뒤 사라진다" 가 주던 "이건 기록이 아니다" 신호가
+      # 없어지므로, 완전성은 `migration_log_file`(bComplete·바이트 수)이 맡고 이 표는 조회 응답의
+      # `sampled: true` 로만 자기 성질을 말한다. 그 필드를 빼면 구분할 방법이 없어진다.
+      REPORT_PROGRESS_LOG_RETENTION_DAYS: ${REPORT_PROGRESS_LOG_RETENTION_DAYS:-0}
+      REPORT_PROGRESS_LOG_SWEEP_MAX: ${REPORT_PROGRESS_LOG_SWEEP_MAX:-5000} # 한 번에 지우는 행 상한
+      REPORT_PROGRESS_LOG_SWEEP_INTERVAL_SEC: ${REPORT_PROGRESS_LOG_SWEEP_INTERVAL_SEC:-3600} # 청소 주기
+      REPORT_PROGRESS_SLOW_MS: ${REPORT_PROGRESS_SLOW_MS:-7500} # 진행률 요청이 이보다 느리면 warn (agent report_timeout_sec 15초의 절반)
+      # 진행률 요청 한 줄 로그를 어디까지 찍나 — off | slow | all. **코드 기본값은 `slow` 인데
+      # 여기서 일부러 `all` 로 덮는다.** 걸러내는 곳을 한 곳(`scripts/migrate_watch.sh` 의 화면
+      # 필터)으로 모으기 위해서다 — `slow` 는 7.5초 넘은 것만 찍으므로 그 아래 구간을 화면이
+      # **볼 기회조차 없다**(안 찍힌 줄은 가릴 수도 없다). 중앙값이 6ms 인 환경에서 1초도 이상한
+      # 값이고, 그 구간이 사라지는 쪽이 요청마다 한 줄 찍히는 비용보다 비싸다. 로그가 무한정
+      # 커지지는 않는다 — 호스트 데몬이 json-file `max-size 10m` · `max-file 3` 으로 회전시킨다.
+      # **문턱을 두 곳에 두지 마라** — 더 엄격한 쪽이 조용히 이겨서 "한쪽이 조용해 다른 쪽이 안
+      # 보인다" 가 된다(2026-10-06 확인). 이름이 `REPORT_PROGRESS_LOG_*`
+      # (표 보관) 계열과 갈라져 있는 것은 의도다 — 그 `_LOG_` 는 DB 표, 이쪽은 콘솔 출력이다.
+      REPORT_PROGRESS_VERBOSITY: ${REPORT_PROGRESS_VERBOSITY:-all}
+      # 등록에 토큰을 요구하나 — open(기본) | token
+      #   open  : 토큰 없이 온 등록도 받고 그 자리에서 VM 토큰을 발급한다
+      #   token : 1회용 enroll 토큰을 미리 VM 에 심어 둬야 등록된다 (옛 동작)
+      # 보안 태세를 바꾸는 스위치라 값을 박지 않고 **여기 적어만 둔다** — 운영자가 이 파일만
+      # 보고 선택지와 기본값을 알되, 기본값은 코드 한 곳(config.ts)에 남는다. 값을 박으면
+      # 나중에 코드 기본값을 token 으로 바꿔도 compose 가 open 을 덮어써 바뀐 줄 모른다.
+      # 되돌리려면 env 에 REPORT_REGISTRATION=token 만 넣으면 된다.
+      #
+      # 빈 값으로 넘겨도 코드 기본값이 쓰인다 — `envEnum` 이 `v.trim() === ''` 를 미설정으로
+      # 본다(`envNum`·`envStr` 도 지금은 같다. 위 머리말 참고).
+      REPORT_REGISTRATION: ${REPORT_REGISTRATION:-}
+      # MQ 전달 보고 인증 — open(기본) | token. (config.ts 의 report.mqReportAuth)
+      #   open  : 인증 없이 받는다. service 토큰이 없는 동안의 상태. 익명 보고마다 경고 로그
+      #   token : service 토큰(`api_token` 의 kind=service)을 요구한다
+      #
+      # **open → token 으로 바꾸기 전에 `MIG_RESTAPI_TOKEN`(아래 MQ 서버 블록)이 채워져 있어야
+      # 한다.** 비어 있으면 401 이 되고 **MQ 는 4xx 를 영구 폐기로 취급**해 전달 보고가 조용히
+      # 사라진다 — 그 엔드포인트가 404 였던 동안 실제로 그렇게 다 사라졌다(2026-09-29).
+      # 잠그는 순서: ① service 토큰 발급 → ② MIG_RESTAPI_TOKEN 에 그 값 → ③ 여기를 token
+      MQ_REPORT_AUTH: ${MQ_REPORT_AUTH:-}
+      # `/servers` 의 `connection` 이 online → stale → offline 로 넘어가는 시각(초).
+      # **25시간이 바닥이다** — agent 는 변화가 없어도 24시간에 한 번은 인벤토리를 보내므로,
+      # 그보다 짧게 잡으면 정상 VM 이 주기적으로 stale 로 깜빡인다. 코드 기본값은
+      # 25*3600 / 72*3600 이고 여기서는 비워 넘긴다(위 주석 참고).
+      REPORT_STALE_AFTER_SEC: ${REPORT_STALE_AFTER_SEC:-}
+      REPORT_OFFLINE_AFTER_SEC: ${REPORT_OFFLINE_AFTER_SEC:-}
+      # OpenStack 인벤토리 캐시 (config.ts 의 openstack 절)
+      OPENSTACK_SYNC_INTERVAL_HOURS: ${OPENSTACK_SYNC_INTERVAL_HOURS:-24} # 0 이면 정기 동기화를 끈다
+      # 클라우드 자격증명 암호화 키 (32바이트, base64 또는 hex). 생성: openssl rand -base64 32
+      #
+      # **미설정이면 자격증명을 저장할 수 없다** — POST /api/v1/cloud-credentials 가 400
+      # secrets_disabled 로 거절한다. 평문으로 떨어뜨리지 않으려고 일부러 막아 둔 것이다.
+      #
+      # **잃으면 복구할 수 없다.** 저장된 자격증명을 되살릴 방법이 없고 openrc 를 다시 넣어야
+      # 한다. 그래서 값은 env/root.env 에 둔다(compose 에 박지 않는다).
+      OPENSTACK_SECRET_KEY: ${OPENSTACK_SECRET_KEY:-}
+      # 프로비저닝 실행 (config.ts 의 provision 절)
+      #
+      # **소켓은 2026-09-28 에 붙었다**(아래 volumes·group_add 참고). 그래도
+      # 기본값은 `disabled` 로 둔다: 모드를 바꾸는 것과 소켓을 붙이는 것은 별개이고, 못 하는데
+      # 할 수 있는 척하면 migration 이 "시작됨" 으로 남고 VM 은 영원히 생기지 않는다(아무도
+      # 등록하러 오지 않아 흔적조차 없다).
+      #
+      # `docker` 로 바꾸기 전에 확인할 것: 아래 MIG_PROVISION_PLUGIN_DIR 이 실재하는 미러를
+      # 가리키는지, state 뿌리가 2770 setgid 인지, group_add 에 10001 이 있는지.
+      MIG_PROVISION_MODE: ${MIG_PROVISION_MODE:-disabled} # disabled | dry_run | docker
+      # tofu-prov 의 /state 뿌리. **호스트 경로여야 한다** — 도커 데몬이 바인드 마운트를
+      # 호스트에서 해석하므로, rest-api 가 컨테이너 안에만 있는 경로에 spec.json 을 쓰면 데몬은
+      # 다른(빈) 호스트 디렉토리를 tofu-prov 에 붙인다. 그래서 아래 volumes 에서 같은 경로를
+      # 같은 이름으로 마운트한다(컨테이너 안과 호스트의 경로가 같아야 한다).
+      MIG_PROVISION_STATE_ROOT: ${MIG_PROVISION_STATE_ROOT:-/var/lib/mig/prov} # tofu-prov 의 /state 뿌리
+      # provider 미러. **비워 두면 프로비저닝이 tofu init 에서 실패한다.**
+      # tofu-prov 이미지의 /opt/mig/tofu/plugins 는 **비어 있고**(실측 0 파일) 이미지에 구운
+      # /etc/mig/tofu.rc 가 `direct { exclude = ["*/*"] }` 로 레지스트리 접속을 막는다 —
+      # 사이트마다 필요한 provider 가 달라 일부러 이미지에 넣지 않았다. 그래서 미러 마운트는
+      # 선택이 아니라 필수다. 이 값도 **호스트 경로**다(데몬이 해석한다).
+      #
+      # **`MIG_TF_PLUGIN_DIR` 과 다른 변수다.** 같은 디렉토리를 가리키지만 규칙이 반대다:
+      #   MIG_TF_PLUGIN_DIR        `./api/tofu-prov/plugins`  상대경로. scripts/first_run.sh 만
+      #                            읽고, 저장소 뿌리에서 도는 스크립트가 쓴다
+      #   MIG_PROVISION_PLUGIN_DIR `/project/api/...`         **절대경로여야 한다.** 도커 데몬이
+      #                            호스트에서 해석하므로 상대경로면 엉뚱한 곳을 붙인다
+      # 한쪽 값을 다른 쪽에 복사하면 조용히 깨진다 — 저장소를 다른 경로로 옮길 때 둘 다 본다.
+      MIG_PROVISION_PLUGIN_DIR: ${MIG_PROVISION_PLUGIN_DIR:-/project/api/tofu-prov/plugins}
+      # 새 VM 의 agent 가 쓸 주소 **두 개**. agent 는 서로 다른 서비스·포트에 말한다:
+      #
+      #   MIG_PROVISION_MQ_URL     → 컨테이너의 MIG_SERVER → conf command_url  (MQ, 8000)
+      #                              명령을 long-poll 하고 ack 하는 곳
+      #   MIG_PROVISION_REPORT_URL → 컨테이너의 MIG_REPORT → conf report_url   (rest-api, 3000)
+      #                              등록·진행률·완료를 보고하는 곳
+      #
+      # **하나로 합치면 안 된다.** 2026-09-29 까지 `run.py` 가 `MIG_SERVER` 를 두 자리에 모두
+      # 심었고, 어느 포트를 넣어도 한쪽이 틀렸다. 증상이 비대칭이라 위험했다 — rest-api 포트를
+      # 넣으면 등록이 되어 **프로비저닝이 성공으로 보고되고** 나중에 명령만 영영 안 내려간다
+      # (테스트 3·4 통과, 테스트 5 에서 "VM 이 명령을 안 가져간다" 로만 보인다).
+      #
+      # `run.py` 는 둘 다 http(s) URL 이어야 `create` 를 시작한다(둘 중 하나가 비면 종료 2).
+      # **값은 사이트마다 다르므로 여기 박지 않고 env/root.env 에 둔다.**
+      MIG_PROVISION_MQ_URL: ${MIG_PROVISION_MQ_URL:-}
+      MIG_PROVISION_REPORT_URL: ${MIG_PROVISION_REPORT_URL:-}
+      # **기본값을 두지 않는다.** 여기 박는 숫자는 반드시 낡는다 — `api/tofu-prov/BUILD` 가
+      # 올라갈 때마다 태그가 바뀌는데 compose 는 그 파일을 읽지 못한다. 낡은 번호가 쓰이면
+      # rest-api 가 없는 이미지를 찾아 **첫 작업에서** `No such image` 로 죽고, 그때까지
+      # `first_run.sh` 와 `stack.sh verify` 는 전부 통과한다(2026-12-02 실측: 빌드 b17,
+      # 기본값 b16). 조용히 도는 것보다 여기서 거부하는 쪽이 낫다.
+      #
+      # 값은 env 생성기가 적는다 — `scripts/setup.sh` 는 VERSION·BUILD 로 계산하고
+      # `deploy/site/install.sh` 는 적재된 태그를 읽는다. 둘 중 하나로 세웠으면 채워져 있다.
+      # 직접 빌드했으면: docker image ls | grep tofu-prov
+      MIG_PROVISION_IMAGE: ${MIG_PROVISION_IMAGE:?env 에 설정하십시오 — setup.sh·install.sh 가 채웁니다. 직접 빌드했으면 docker image ls 의 tofu-prov 태그를 적습니다}
+      MIG_PROVISION_MAX_TARGETS: ${MIG_PROVISION_MAX_TARGETS:-20} # migration 하나의 VM 수 상한
+      MIG_PROVISION_ENROLL_TTL_SEC: ${MIG_PROVISION_ENROLL_TTL_SEC:-86400} # 새 VM 에 심는 enroll 토큰 수명
+      # 새 VM 에 agent 를 심을 번들. **둘 다 있어야** user-data 에 agent 블록이 들어간다 —
+      # `run.py` 가 url 과 sha256 을 함께 요구하므로 **하나만 넣으면 조용히 무시된다**(url 만
+      # 넣고 왜 안 되나 헤매는 자리다). 비어 있으면 VM 이 맨 OS 로 뜨고 등록은 사람이 한다.
+      #
+      # **값을 박지 않는다** — 번들 배포 위치가 아직 정해지지 않았고, 틀린 주소가 기본값이 되면
+      # 조용한 설치 실패로 간다. 정해지면 env 에 넣는다.
+      MIG_AGENT_BUNDLE_URL: ${MIG_AGENT_BUNDLE_URL:-}
+      MIG_AGENT_BUNDLE_SHA256: ${MIG_AGENT_BUNDLE_SHA256:-}
+      # MQ 서버 제어면 — rest-api 가 backup·recovery 실행 명령을 넣는 곳.
+      # 54000 은 rest-api 전용 면이고 호스트에 게시되지 않는다(compose 네트워크 안에서만 닿는다).
+      # VM 이 쓰는 면은 8000(/agent/v1)이라 서로 다르다.
+      #
+      # 명령을 DB(mig_manager.vm_command)에 직접 INSERT 하지 않는다: MQ 서버가 지키는 불변식을
+      # rest-api 가 베껴야 하고(VM 단위 연속 번호를 행 잠금으로 증가, payload 바이트 원형 보존,
+      # lease·재전달·dead-letter·TTL), 두 곳에 구현되면 갈라진다. 갈라진 증상은 "명령이 순서대로
+      # 안 간다" 처럼 원인에서 먼 곳에 나타난다.
+      MIG_CMD_API_URL: ${MIG_CMD_API_URL:-http://mig-mq-rest-api:54000}
+      # operator 이상 역할이 필요하다. 발급:
+      #   docker compose run --rm mig-mq-cli create-api-key --role operator --name rest-api --expires-in-days 90
+      # 비어 있으면 **명령 발행만** 실패한다(보고면 /report/v1 은 그대로 돈다). 쓰는 자리에서
+      # 막는 것이 맞다 — 기동을 거부하면 VM 들의 진행률·등록·인벤토리 보고까지 같이 끊긴다.
+      MIG_CMD_API_KEY: ${MIG_CMD_API_KEY:-}
+      # 명령의 kind — VM 의 programs.conf 와 바이트 단위로 같아야 한다. 실제 프로그램이
+      # 정해지면 여기만 바꾼다(코드는 건드릴 것이 없다). 지금 값은 자리표시다.
+      MIG_CMD_KIND_BACKUP: ${MIG_CMD_KIND_BACKUP:-backup.start}
+      MIG_CMD_KIND_RECOVERY: ${MIG_CMD_KIND_RECOVERY:-recovery.start}
+      MIG_CMD_TTL_SEC: ${MIG_CMD_TTL_SEC:-3600}
+      # 프로비저닝 컨테이너(tofu-prov)의 자원 상한 — **값을 박지 않고 빈 값으로 넘긴다.**
+      # 코드 기본값이 둘 다 0 = "안 걸기" 라 지금 동작은 그대로다
+      # (`api/src/config.ts` 의 `provision.cpuLimit`·`provision.memLimitMb`).
+      # **줄 번호로 가리키지 않는다** — 그 파일은 rest-api 영역이고 provision 블록이 계속
+      # 자라서, 맞는 숫자를 적어 두면 그쪽이 한 줄 더할 때 조용히 어긋난다(2026-10-12
+      # 지적). 식별자는 파일이 흔들려도 안 깨진다.
+      #
+      # **왜 비워서라도 여기 두나** — 이 `environment:` 는 명시 허용 목록이라 **적지 않은 변수는
+      # 컨테이너에 아예 없다.** 그러면 나중에 `env/root.env` 에 값을 넣어도 **조용히 안 먹는다**
+      # (2026-10-02 에 `REPORT_PROGRESS_LOG_*` 셋이 정확히 그래서 7일 보관이 안 바뀌었다).
+      # 빈 값으로 두면 코드 기본값이 쓰이고, 수치가 정해지는 날 `env` 한 줄로 끝난다.
+      #
+      # **수치를 지금 박지 않는 이유** — 아직 재지 않았다. 호스트는 4 vCPU · 7GB 이고
+      # `maxTargets` 가 20 인데 **다중 target 동시 기동을 해 본 적이 없다.** 메모리를 낮게 박으면
+      # `tofu apply` 중간에 OOM(exit 137)이 나고, 그때 **클라우드에는 VM 이 있는데
+      # `result.json`·`resources.json` 이 없어 우리가 그 자원을 모른다** — 지금 증상(진행률 한 번이
+      # 7초)보다 훨씬 비싸다. 다중 target 시험에서 `docker stats --no-stream` 최대값을 재고 정한다.
+      #
+      # 단위: CPU 는 코어 수(소수 가능, 1.5 → NanoCpus 1500000000), 메모리는 MiB(512 → 536870912).
+      # **도커가 MemorySwap 을 자동으로 그 2배로 잡으므로 이 값은 RSS 상한이고 총 사용량 상한이
+      # 아니다**.
+      MIG_PROVISION_CPU_LIMIT: ${MIG_PROVISION_CPU_LIMIT:-}
+      MIG_PROVISION_MEM_LIMIT_MB: ${MIG_PROVISION_MEM_LIMIT_MB:-}
+    ports:
+      # 경계: 플랫폼 밖 ↔ 관리 VM 은 rest-api 만, 같은 플랫폼의
+      # client VM ↔ 관리 VM 은 rest-api(보고)와 MQ 서버(명령 수신)가 각자 역할대로 쓴다.
+      # 그래서 두 서비스 모두 관리 VM 의 내부 IP 에만 연다(BIND_ADDR). 밖에서 들어오는 것은
+      # 보안 그룹에서 rest-api 포트만 통과시킨다. 0.0.0.0 으로 열지 않는다.
+      - "${BIND_ADDR:-127.0.0.1}:${API_PORT}:3000"
+    # 비-root 로 돈다 (소켓 + 비-root).
+    #
+    # **아래 docker 소켓이 이 컨테이너를 호스트 root 와 동등하게 만든다.** 소켓에 닿는 쪽은
+    # 특권 컨테이너를 띄우거나 호스트 루트를 마운트할 수 있고, uid 1000 이라는 사실은 그것을
+    # 막지 못한다. 그래서 `user` 는 소켓 위험의 **해결이 아니라 깊이 방어**다 — 컨테이너 자신의
+    # 파일 접근을 좁히고(바인드 마운트된 /app 을 root 권한으로 쓰지 못한다), 소켓 API 까지
+    # 닿지 못하는 종류의 결함이 자동으로 root 가 되지 않게 한다.
+    #
+    # 소켓=root 를 실제로 끊으려면 허용할 Docker API 호출만 통과시키는 **소켓 프록시**가
+    # 필요하다. 프로비저닝이 쓰는 호출은 몇 개뿐(컨테이너 생성·시작·로그·삭제)이라 좁히기
+    # 좋다. 지금은 넣지 않았다 — 필요해지면 그때 둔다.
+    #
+    # 1000:1000 은 이미지의 node 사용자다(실측: `node:x:1000:1000`). 바인드 마운트되는
+    # /project/api 가 ubuntu(1000) 소유라 uid 가 맞아떨어진다. prod 타겟은 이미 `USER node`
+    # 로 돌고 dev 만 빠져 있었다.
+    user: "1000:1000"
+    # 988 = 호스트 docker 그룹 GID (실측: `docker:x:988:ubuntu`). 소켓이 `root:docker 660`
+    # 이라 그룹만 얹으면 닿는다. **호스트를 옮기면 이 값이 달라진다** — `getent group docker`
+    # 로 확인하고 고쳐라. 틀리면 소켓 접근이 EACCES 로 막힌다(기동은 된다).
+    #
+    # 10001 = tofu-prov 컨테이너의 uid/gid. **결과 파일을 읽기 위해 필요하다.** tofu-prov 가
+    # 쓰는 result.json · resources.json 은 0640 이고 그룹이 10001 이라, 이 그룹에 들지 않으면
+    # rest-api 가 EACCES 로 못 읽는다. 그러면 **프로비저닝이 성공해도** vm_prov_run ·
+    # vm_prov_resource 에 아무것도 안 남고, 나중에 destroy 할 근거가 없어 VM·볼륨이 고아가
+    # 된다(2026-09-29 실측). 0644 로 넓히면 이 그룹이 필요 없지만 그 호스트의 누구나 새 VM 의
+    # 내부 IP·인스턴스 ID 를 읽게 된다. **10001 은 이미지가 고정한 값이라** 호스트마다 달라지지
+    # 않아 변수로 빼지 않았다.
+    group_add: ["${DOCKER_GID:-988}", "10001"]
+    volumes:
+      - ./api:/app
+      # 컨테이너에서 설치한 node_modules 를 호스트 폴더가 덮어쓰지 않도록 가린다.
+      # **익명 볼륨이 아니라 이름 있는 볼륨이다** — 이미지에서 root 로 `npm ci` 한 내용이
+      # 볼륨 초기화 때 그대로 복사돼 root 소유가 되므로, 비-root 로 돌리려면 한 번
+      # chown 해야 한다. 익명 볼륨은 이름이 무작위라 그 작업을 반복할 수 없다.
+      #   docker compose run --rm --user root --entrypoint sh api \
+      #     -c 'chown -R 1000:1000 /app/node_modules'
+      - api_node_modules:/app/node_modules
+      # 프로비저닝 컨테이너를 띄우기 위한 소켓.
+      # MIG_PROVISION_MODE 가 disabled 인 동안은 아무 일도 일어나지 않는다 — 소켓 마운트와
+      # 모드 전환은 따로다. rest-api 쪽 docker 모드가 들어온 뒤에 모드를 바꾼다.
+      - /var/run/docker.sock:/var/run/docker.sock
+      # tofu-prov 의 state 뿌리. **호스트와 컨테이너의 경로가 같아야 한다** — rest-api 가
+      # 여기에 spec.json 을 쓰고 같은 경로 문자열을 도커 데몬에 넘겨 tofu-prov 의 /state 로
+      # 붙인다. 경로가 다르면 데몬은 빈 호스트 디렉토리를 붙이고, 컨테이너는 사양이 없다며
+      # 종료 2 로 죽는데 원인이 어디에도 보이지 않는다.
+      #
+      # 소유권이 까다롭다 — **쓰는 uid 가 둘이다.** api 가 1000(node), tofu-prov 가
+      # 10001(mig)이고 둘 다 써야 한다. 그래서 뿌리를 setgid 로 둔다:
+      #   sudo install -d -o 1000 -g 10001 -m 2770 /var/lib/mig/prov
+      # setgid(2) 덕에 api 가 만드는 하위 디렉토리가 gid 10001 을 물려받는다.
+      #
+      # **그것만으로는 부족하다**(2026-09-28 실측): 하위 디렉토리를 mode 0700 으로 만들면
+      # 그룹을 물려받아도 그룹 비트가 0 이라 uid 10001 이 읽지도 쓰지도 못한다. 만드는 쪽이
+      # 0o2770 으로 만들어야 한다 — api/src/migrate/provisioner.ts 의 mkdir.
+      #
+      # 0777 로 넓히지 않는다: state 에 등록 토큰이 평문으로 남아 그 호스트의 누구나 읽게 된다.
+      - ${MIG_PROVISION_STATE_ROOT:-/var/lib/mig/prov}:${MIG_PROVISION_STATE_ROOT:-/var/lib/mig/prov}
+    depends_on: *app-depends
+    restart: unless-stopped
+
+  # agent 설치 번들 서버 — 프로비저닝된 VM 이 cloud-init 에서 여기로 받아 간다.
+  #
+  # **2026-09-29 까지 사람이 띄운 `python3 -m http.server` 였다.** 띄운 셸이 끝나면
+  # 죽고, 죽은 것을 아무도 모른 채 프로비저닝이 계속 돈다 — 그러면 VM 은 뜨고 agent 만 없어서
+  # 증상이 "등록이 안 온다" 로 나오고 원인에서 멀다(그 모양을 그날 여섯 번 쫓았다).
+  #
+  # 내보내는 것은 `deploy/bundle/nginx.conf` 가 정한다 — tar.gz 와 .sha256 뿐이고 디렉토리
+  # 목록은 내보내지 않는다. dist 에 추출된 트리와 벤더 포터블 바이너리가 함께 있어서다.
+  #
+  # **이것은 개발 환경의 다리다.** 운영에서 맞는 답은 agent 를 OpenStack 골든 이미지에 미리
+  # 넣는 것이다 — `render_user_data` 의 `test -x` 게이트가 "있으면 내려받지 않는다" 로 돼 있어
+  # 그러면 이 서비스도, MIG_AGENT_BUNDLE_SHA256 배선도 필요 없어진다. 그 해시는 번들을 다시
+  # 빌드할 때마다 바뀌어서 2026-09-29 하루에 세 번 어긋났다.
+  bundle:
+    image: nginx:alpine
+    init: true
+    volumes:
+      # 산출물은 agent 쪽 빌드가 만든다. **읽기 전용이다** — 이 서비스는 내보내기만 한다.
+      - ./mq/new_agent/mig_agent/dist:/srv/bundle:ro
+      - ./deploy/bundle/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    ports:
+      # 같은 경계 규칙을 따른다: 관리 VM 의 내부 IP 에만 연다.
+      # 프로비저닝된 VM 이 같은 대역에 뜨므로 그것으로 닿는다. 0.0.0.0 으로 열지 않는다.
+      - "${BIND_ADDR:-127.0.0.1}:${MIG_BUNDLE_PORT:-8088}:8088"
+    restart: unless-stopped
+
+  mq:
+    build:
+      context: ./mq
+      target: dev
+    init: true
+    environment:
+      <<: [*db-env, *mq-env]
+      DB_NAME: ${MQ_DB_NAME}
+      PREFETCH: ${PREFETCH:-10} # 빈 값이면 prefetch(0) = 무제한이 되므로 기본값 지정
+    volumes:
+      - ./mq:/app
+      - /app/node_modules
+    depends_on: *app-depends
+    restart: unless-stopped
+
+  rabbitmq:
+    image: rabbitmq:4-management-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD}
+    ports:
+      - "${BIND_ADDR:-127.0.0.1}:${RABBITMQ_UI_PORT}:15672" # 관리 UI
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    # **재시작 정책이 없으면 이 둘만 안 돌아온다 (2026-10-14 발견).** 상주 서비스 6개는
+    # unless-stopped 인데 db·rabbitmq 만 비어 있었다. api·mq 와 mig-mq-migrate 가
+    # depends_on: service_healthy 로 이 둘을 기다리므로, 호스트·도커 데몬이 재시작하면
+    # 이 둘이 안 뜨고 그 뒤로 스택 전체가 못 뜬다(10-13 01:33 재부팅 뒤 손으로 올렸다).
+    restart: unless-stopped
+
+  db:
+    image: mariadb:11
+    environment:
+      MARIADB_ROOT_PASSWORD: ${DB_ROOT_PASSWORD}
+      # DB 는 init/10-, 20- 스키마가 CREATE DATABASE 로 직접 만든다 (MARIADB_DATABASE 미사용).
+      # 아래 두 값은 90-users.sh 의 GRANT 대상이며, 스키마 파일의 DB 이름과 일치해야 한다.
+      API_DB_NAME: ${API_DB_NAME}
+      MQ_DB_NAME: ${MQ_DB_NAME}
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      # MQ 서버 역할별 계정 (90-users.sh 가 생성). 비워 두면 그 계정만 만들지 않는다 —
+      # 그때는 mig-mq-migrate·mig-mq-sweeper 가 위의 DB_USER 를 그대로 쓴다.
+      MIG_MIGRATE_DB_USER: ${MIG_MIGRATE_DB_USER:-}
+      MIG_MIGRATE_DB_PASSWORD: ${MIG_MIGRATE_DB_PASSWORD:-}
+      MIG_WORKER_DB_USER: ${MIG_WORKER_DB_USER:-}
+      MIG_WORKER_DB_PASSWORD: ${MIG_WORKER_DB_PASSWORD:-}
+      MIG_READONLY_DB_USER: ${MIG_READONLY_DB_USER:-}
+      MIG_READONLY_DB_PASSWORD: ${MIG_READONLY_DB_PASSWORD:-}
+      # kafka-connect 가 binlog 를 읽는 CDC 계정 (90-users.sh 가 생성)
+      CDC_DB_USER: ${CDC_DB_USER}
+      CDC_DB_PASSWORD: ${CDC_DB_PASSWORD}
+    ports:
+      - "${BIND_ADDR:-127.0.0.1}:${DB_PORT}:3306" # VM 에서 DB 클라이언트로 접속할 때만 필요
+    volumes:
+      - db-data:/var/lib/mysql
+      - ./db/init:/docker-entrypoint-initdb.d:ro # 볼륨이 비어 있을 때(최초 1회)만 실행
+      - ./db/conf.d/50-binlog.cnf:/etc/mysql/conf.d/50-binlog.cnf:ro # CDC 용 binlog(ROW). 매 기동 시 적용
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    # **재시작 정책이 없으면 이 둘만 안 돌아온다 (2026-10-14 발견).** 상주 서비스 6개는
+    # unless-stopped 인데 db·rabbitmq 만 비어 있었다. api·mq 와 mig-mq-migrate 가
+    # depends_on: service_healthy 로 이 둘을 기다리므로, 호스트·도커 데몬이 재시작하면
+    # 이 둘이 안 뜨고 그 뒤로 스택 전체가 못 뜬다(10-13 01:33 재부팅 뒤 손으로 올렸다).
+    restart: unless-stopped
+
+  # --- CDC: job_event_outbox → kafka-connect → kafka ---
+  # 운영 구성(deploy/data/compose.yaml)과 같은 값이다. 한쪽을 고치면 다른 쪽도 고친다.
+  #
+  # ■ 기본 구성에서 뺀 이유 (2026-09-21)
+  #   2026-09-18 설계 변경으로 VM 의 보고가 rest-api 로 직접 가면서 job 이벤트(mig.job.events)를
+  #   읽는 쪽이 없어졌다. 읽는 쪽이 없는 브로커를 관리 VM 마다 띄울 이유가 없어 kafka ·
+  #   kafka-connect · cdc-init 세 서비스를 compose profile `cdc` 로 묶어 기본 `up` 에서 뺐다.
+  #   **파일과 설정은 지우지 않는다.** 재도입 조건: 다른 MDC 연동 · 외부 클라우드 · 감사 로그.
+  #
+  # ■ 지금은 **휴면**이다 (2026-09-21 이름 변경 증분)
+  #   커넥터가 캡처하던 job_event_outbox 테이블이 outbox 폐기로 사라졌다(RESTRUCTURE_PLAN §0).
+  #   profile 을 켜면 cdc-init 은 없는 테이블을 캡처하려다 실패한다. 재도입할 때는 캡처 대상
+  #   테이블부터 다시 정한다. 커넥터 JSON(deploy/data/cdc/)은 CDC_OUTBOX.md §4.2 블록과
+  #   바이트가 같아야 해서(register_connector.py --check-doc) 문서와 함께 갱신한다.
+  #
+  # ■ 다시 켜는 법 (셋이 한 묶음이라 profile 하나로 같이 뜬다)
+  #   ./scripts/stack.sh --cdc up          # 기동 + 검증 (verify/status/logs/down 에도 --cdc)
+  #   docker compose --profile cdc up -d   # compose 로 직접
+  #   켜기 전에 .env 의 KAFKA_CLUSTER_ID · CDC_DB_USER · CDC_DB_PASSWORD 를 채운다
+  #   (env/root.env.example 의 CDC 절. stack.sh 는 --cdc 일 때만 이 값들을 필수로 본다).
+  #
+  # ■ profile 을 꺼도 남아 있는 것 (일부러 그대로 둔다)
+  #   - db 의 CDC_DB_USER / CDC_DB_PASSWORD 와 db/init/90-users.sh 의 mig_cdc 계정
+  #   - db/conf.d/50-binlog.cnf 의 ROW binlog, kafka-data 볼륨 선언
+  #   profile 을 켜는 날 db 볼륨을 다시 만들지 않아도 되도록 DB 쪽 준비는 유지한다.
+  kafka:
+    profiles: ["cdc"]
+    image: ${KAFKA_IMAGE:-apache/kafka:4.1.0}
+    environment:
+      # 단일 노드 KRaft (broker + controller)
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      # 볼륨 포맷에 기록되는 값. profile 이 꺼져 있어도 쓰도록 :? (required) 를 쓰지 않는다 —
+      # compose 는 profile 로 걸러내기 **전에** 파일 전체를 보간하므로 :? 를 두면 CDC 를 끈
+      # 사람까지 모든 docker compose 명령이 멈춘다(실측). 대신 값이 비었는지는
+      # scripts/stack.sh 가 --cdc 일 때 검사한다. 생성 방법은 env/root.env.example.
+      CLUSTER_ID: ${KAFKA_CLUSTER_ID:-}
+      KAFKA_HEAP_OPTS: ${KAFKA_HEAP_OPTS:--Xms256m -Xmx512m}
+    # ports 없음: 브로커는 compose 내부 네트워크 전용
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD", "/opt/kafka/bin/kafka-broker-api-versions.sh", "--bootstrap-server", "localhost:9092"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    restart: unless-stopped
+
+  kafka-connect:
+    profiles: ["cdc"] # kafka 와 같은 이유로 기본 구성에서 제외 (위 "CDC" 주석)
+    image: ${CONNECT_IMAGE:-quay.io/debezium/connect:3.6.0.Final}
+    environment:
+      BOOTSTRAP_SERVERS: kafka:9092
+      # 워커 그룹·내부 토픽 이름. 오프셋이 이 토픽에 있으므로 운영 중 바꾸지 않는다.
+      # 2026-09-21 이름 변경으로 zm-connect* → mig-connect* (아직 한 번도 운영에 들어가지 않았다)
+      GROUP_ID: mig-connect
+      CONFIG_STORAGE_TOPIC: mig-connect_configs
+      OFFSET_STORAGE_TOPIC: mig-connect_offsets
+      STATUS_STORAGE_TOPIC: mig-connect_statuses
+      KEY_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      VALUE_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      CONNECT_KEY_CONVERTER_SCHEMAS_ENABLE: "true"
+      CONNECT_VALUE_CONVERTER_SCHEMAS_ENABLE: "true"
+      CONFIG_STORAGE_REPLICATION_FACTOR: 1
+      OFFSET_STORAGE_REPLICATION_FACTOR: 1
+      STATUS_STORAGE_REPLICATION_FACTOR: 1
+      HEAP_OPTS: ${CONNECT_HEAP_OPTS:--Xms256m -Xmx1G}
+    ports:
+      - "127.0.0.1:${CONNECT_PORT:-48083}:8083" # 운영자 점검용 REST, VM 밖 공개 안 함
+    depends_on:
+      kafka:
+        condition: service_healthy
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8083 && printf 'GET /connectors HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q ' 200 ' <&3"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      start_period: 60s
+    restart: unless-stopped
+
+  # 커넥터를 PUT 으로 등록하고 RUNNING 이면 종료 (Exited (0) 이 정상).
+  # 이름·토픽에 설치별 접미사를 붙이지 않는다.
+  # 재등록: docker compose --profile cdc run --rm cdc-init
+  # **휴면**: 커넥터 이름·토픽은 mig-job-events / mig.job.events 로 가기로 했으나, 템플릿은
+  # CDC_OUTBOX.md §4.2 블록과 바이트가 같아야 해서(register_connector.py --check-doc) 문서가
+  # 갱신될 때 함께 바꾼다. 지금 파일은 옛 이름(zm-job-events)이다 — 문서 담당은 v2 세션.
+  cdc-init:
+    profiles: ["cdc"] # kafka 와 같은 이유로 기본 구성에서 제외 (위 "CDC" 주석)
+    image: ${CDC_INIT_IMAGE:-python:3.12-alpine}
+    command: ["python3", "/cdc/register_connector.py"]
+    environment:
+      CONNECT_URL: http://kafka-connect:8083
+      CDC_SERVER_ID: ${CDC_SERVER_ID:-184055}
+      CDC_DB_USER: ${CDC_DB_USER}
+      CDC_DB_PASSWORD: ${CDC_DB_PASSWORD}
+      CDC_DB_HOST: db
+      CDC_DB_PORT: "3306"
+      CDC_BOOTSTRAP: kafka:9092
+    volumes:
+      - ./deploy/data/cdc:/cdc:ro
+    depends_on:
+      kafka-connect:
+        condition: service_healthy
+      db:
+        condition: service_healthy
+      # 스키마를 만드는 마이그레이션 뒤에 둔다.
+      # 방향에 주의: 의존은 "profile 안(cdc-init) → profile 밖(mig-mq-migrate)" 이라 문제가 없다.
+      # 반대로 profile 밖 서비스가 kafka·kafka-connect·cdc-init 에 depends_on 하면 기본 up 이
+      # 막히므로 그런 의존은 두지 않는다 (2026-09-21 기준 루트·deploy 어디에도 없다).
+      mig-mq-migrate:
+        condition: service_completed_successfully
+    restart: "no"
+
+  # --- MQ 서버 (mig-mq-*) ----------------------------------------------------
+  # 기동 순서: db(healthy) → mig-mq-migrate(정상 종료) → mig-mq-api·mig-mq-rest-api·mig-mq-sweeper
+
+  # 1회성. `Exited (0)` 이 정상이고, 적용할 것이 없으면 "is up to date" 만 찍는다(멱등).
+  # command 가 아니라 entrypoint 로 역할을 고정한다 — docker compose run 은 command 를
+  # 덮어쓰고 entrypoint 는 그대로 두므로 이렇게 해야 인자를 덧붙일 수 있다:
+  #   docker compose run --rm mig-mq-migrate --status
+  #   docker compose run --rm mig-mq-migrate --dry-run
+  # 주의: 대상 DB 에 옛 테이블(v1 의 job_detail·job_info·module_info·server_basic·
+  #       server_module_info, v2 의 outbox 계열)이 있으면 거부된다. 기존 db 볼륨은 먼저 정리한다.
+  mig-mq-migrate:
+    image: *mig-image
+    entrypoint: ["/usr/local/bin/mig-entrypoint", "migrate"]
+    environment:
+      <<: *mig-db-env
+      # DDL 권한이 필요한 유일한 역할. 비어 있으면 위의 MIG_DB_* 를 그대로 쓴다
+      # (env.example [역할별 DB]. config.py 는 빈 값을 미설정으로 본다).
+      MIG_MIGRATE_DB_USER: ${MIG_MIGRATE_DB_USER:-}
+      MIG_MIGRATE_DB_PASSWORD: ${MIG_MIGRATE_DB_PASSWORD:-}
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+  # 공개 API. VM 이 명령을 가져가는 /agent/v1 과 /health 만 제공한다(/api/ 는 없다).
+  # TLS 는 붙이지 않는다 — 앞단 프록시 몫.
+  # Docker 가 연 포트는 호스트 방화벽을 우회하므로 BIND_ADDR 은 사설 IP 나 127.0.0.1 로 둔다.
+  mig-mq-api:
+    image: *mig-image
+    command: ["api", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      <<: *mig-db-env
+    ports:
+      # VM 은 명령 수신(/agent/v1)을 위해 이 포트에 붙는다. rest-api 와 같은 BIND_ADDR 을 쓴다
+      # (관리 VM 의 내부 IP). 기본값 127.0.0.1 은 로컬 개발용이다.
+      - "${BIND_ADDR:-127.0.0.1}:${MIG_API_PORT:-8000}:8000"
+    depends_on:
+      mig-mq-migrate:
+        condition: service_completed_successfully
+    # 슬림 이미지에는 curl 이 없다. 이미지에 들어 있는 mig-healthcheck 를 쓴다.
+    healthcheck:
+      test: ["CMD", "mig-healthcheck", "--quiet", "http://127.0.0.1:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+    stop_signal: SIGTERM
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  # rest-api 전용 리스너 (/api/v1 의 commands·api-keys + /health).
+  # **ports 를 쓰지 않는다** — compose 네트워크 안에서 http://mig-mq-rest-api:54000 으로만 닿는다.
+  mig-mq-rest-api:
+    image: *mig-image
+    command: ["rest-api"]
+    environment:
+      <<: *mig-db-env
+      # 다른 컨테이너(api = rest-api)가 닿아야 하므로 0.0.0.0. 기본값 127.0.0.1 이면 붙지 못한다.
+      # 호스트 포트로는 절대 게시하지 않으므로 rest-api 의 53307 과 충돌하지 않는다.
+      # (변수 이름의 INTERNAL 부분은 그대로 둔다 — RESTRUCTURE_PLAN §1.2)
+      MIG_INTERNAL_API_HOST: 0.0.0.0
+      MIG_INTERNAL_API_PORT: "54000"
+    depends_on:
+      mig-mq-migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "mig-healthcheck", "--quiet", "http://127.0.0.1:54000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+    stop_signal: SIGTERM
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  # 4항목: redeliver · expire · report_retry · cleanup. HTTP 리스너가 없어 헬스체크를 두지 않는다.
+  mig-mq-sweeper:
+    image: *mig-image
+    command: ["sweeper"]
+    environment:
+      <<: *mig-db-env
+      # 비어 있으면 위의 MIG_DB_* 를 그대로 쓴다(env.example [역할별 DB]).
+      MIG_WORKER_DB_USER: ${MIG_WORKER_DB_USER:-}
+      MIG_WORKER_DB_PASSWORD: ${MIG_WORKER_DB_PASSWORD:-}
+      # 전달 결과를 보고할 rest-api. 아직 받는 쪽이 없으면 비워 둔다 — 보고 행은 pending 으로
+      # 쌓이고 cleanup 의 보존 기간(MIG_COMMAND_RETENTION_DAYS)이 상한 역할을 한다.
+      # URL 을 주면서 토큰을 주지 않으면 기동을 거부한다(env.example [rest-api]).
+      MIG_RESTAPI_URL: ${MIG_RESTAPI_URL:-}
+      MIG_RESTAPI_TOKEN: ${MIG_RESTAPI_TOKEN:-}
+    depends_on:
+      mig-mq-migrate:
+        condition: service_completed_successfully
+    stop_signal: SIGTERM
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  # 초기 API key 발급용. profiles 때문에 up 으로는 뜨지 않고 run 으로만 쓴다.
+  # mig-mq-migrate 와 같은 이유로 command 가 아니라 entrypoint 로 역할을 고정한다.
+  #   docker compose run --rm mig-mq-cli create-api-key --role admin --name ops-admin --bootstrap
+  # --bootstrap 은 활성 키가 하나라도 있으면 종료코드 3 으로 거부한다. 원문은 한 번만 출력된다.
+  # (runner 자격증명 발급은 없어졌다 — runner 가 없다.)
+  mig-mq-cli:
+    image: *mig-image
+    entrypoint: ["/usr/local/bin/mig-entrypoint", "cli"]
+    environment:
+      <<: *mig-db-env
+    depends_on:
+      db:
+        condition: service_healthy
+    profiles: ["tools"]
+    restart: "no"
+
+volumes:
+  db-data:
+  rabbitmq-data:
+  kafka-data:
+  # api 의 node_modules. 이름을 붙인 이유는 소유권을 한 번 맞춰야 하기 때문이다 —
+  # api 서비스의 volumes 주석 참고.
+  api_node_modules:
+  # MQ 서버 전용 볼륨은 없다. 2026-09-18 설계 변경으로 저장소·모듈·로그 경로가 모두
+  # 없어졌고(zm-storage·zm-modules·zm-server-modules·zm-logs 삭제) MQ 서버는 DB 만 쓴다.
