@@ -35,15 +35,20 @@
 #
 #   state/vm.json     모르는 vm id → 보고가 `422 vm_id_mismatch` 로 거부된다
 #   state/inbox.json  옛 명령 커서. 새 관리 VM 은 seq 1 부터 발행하므로 커서가 3 이면
-#                     그 명령들을 **MQ 가 배달 없이 implicit ack** 하여 작업이 imaging 에서
-#                     영원히 멈춘다. **오류가 한 줄도 안 난다**(2026-10-18 실측).
+#                     그 명령들이 **배달되지 않는다**(MQ 가 nSeq > after 로만 내보낸다) —
+#                     작업이 imaging 에서 영원히 멈추고 **오류가 한 줄도 안 난다**.
+#                     **MQ 서버 판에 따라 더 나빠진다**: 가드(nDeliveryCount > 0) 이전에는
+#                     MQ 가 미배달 명령까지 implicit ack 해 **명령이 아예 사라졌다**
+#                     (2026-10-18·12-06 실측). 가드 이후로는 ack 되지 않고 미배달로 남아
+#                     vm_command 에 dtAckedAt IS NULL · nDeliveryCount = 0 으로 **보인다**
+#                     (c94fab8, 3.167 배포). MQ 가드는 번들과 **따로 배포된다**(MQ 재빌드).
 #                     b29 이후는 커서에 백엔드를 함께 적어 백엔드가 바뀌면 스스로 0 으로
 #                     되돌린다. 단 **b29 이전에 쓰인 커서 파일은 백엔드 기록이 없어 판단
 #                     대상이 아니다**(그 agent 가 b29 로 올라가 커서를 한 번 저장한 다음부터 걸린다).
 #   state/seen.jsonl  끝낸 명령의 기록. **중복 제거 키가 번들 판에 따라 다르다.**
 #                     b29 이전은 command_id(MQ vm_command.nID)라, 관리 VM 을 다시 깔면
 #                     그 번호가 1 부터 다시 나와 **id 가 겹치는 새 명령을 「이미 했다」로
-#                     보고 실행 없이 다시 ack** 한다. inbox.json 의 MQ implicit-ack 과
+#                     보고 실행 없이 다시 ack** 한다. 위 inbox.json 커서와
 #                     **증상은 같고 주체가 다르다** — 이쪽은 에이전트가 배달받은 뒤 ack 한다.
 #                     b29 이후는 키가 message_id(봉투 uuid)라 겹치지 않는다. **그러나
 #                     b29 이전에 쓰인 줄은 uuid 가 없어 계속 command_id 로 대조되므로,

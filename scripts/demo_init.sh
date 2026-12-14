@@ -1,23 +1,27 @@
 #!/usr/bin/env bash
-# demo_init.sh — setup.sh 뒤에 1회. 런북 2·3·4·6 을 한 번에 접는다.
+# demo_init.sh — setup.sh 뒤에 1회. 설치 후 수동이던 초기화를 한 번에 접는다.
 #
-#   2  저장소(NFS) export
-#   3  rest-api 관리자 토큰 mus_ 발급 → /root/mus_token.txt · test/token 저장
-#   4  MQ operator 키 mgt_ 발급 → env/root.env 의 MIG_CMD_API_KEY 기입 + /root/mgt_cmd_key.txt 저장 → api 재기동
-#   6  저장소를 API(/repositories)에 등록 → id 출력
+#   NFS   저장소 export
+#   mus_  rest-api 관리자 토큰 발급 → /root/mus_token.txt · test/token 저장
+#   mgt_  MQ operator 키 발급 → env/root.env 의 MIG_CMD_API_KEY 기입 + /root/mgt_cmd_key.txt → api 재기동
+#   repo  저장소를 API(/repositories)에 등록 → id 출력
+#   (옵션) --openstack-rc 를 주면: OpenStack 자격 등록 + 인벤토리 동기화까지 이어서 한다
 #
 # **멱등하다.** 이미 끝난 단계는 [건너뜀]. 끝에 두 토큰 파일 위치와 mus_ 원문·저장소 id 를 보여준다.
 #
-# 남는 수동은 5(OpenStack 자격)·7(인벤토리 동기화)뿐 — RC 파일·순서 때문에 자연스레 수동이다.
-#
 # 사용법:
-#   scripts/demo_init.sh --ip <관리 VM IP> --subnet <소스 대역>
+#   scripts/demo_init.sh --ip <관리 VM IP> --subnet <소스 대역> [--openstack-rc <openrc.sh 경로>]
 #   예:  scripts/demo_init.sh --ip 192.168.3.167 --subnet 192.168.3.0/24
+#        scripts/demo_init.sh --ip 192.168.3.167 --subnet 192.168.3.0/24 --openstack-rc /root/openrc.sh
 #   (MGR 환경변수가 있으면 --ip 생략 가능)
+#
+# **--openstack-rc 는 콘솔에서(사람이) 돌려라** — RC 를 source 할 때 OpenStack 비밀번호를
+# 한 번 물어본다(파일·인자에 안 남긴다). 무인(非TTY)으로 돌리면 비번 입력이 안 돼 멈춘다.
 set -euo pipefail
 
 IP="${MGR:-}"
 SUBNET=""
+OPENRC=""
 REPO_PATH="/srv/mig-repository"
 MOUNT_PATH="/mnt/repository"
 MUS_FILE="/root/mus_token.txt"
@@ -30,8 +34,9 @@ die() { printf '✗ %s\n' "$*" >&2; exit 1; }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --ip)      IP="${2:-}"; shift 2 ;;
-    --subnet)  SUBNET="${2:-}"; shift 2 ;;
+    --ip)          IP="${2:-}"; shift 2 ;;
+    --subnet)      SUBNET="${2:-}"; shift 2 ;;
+    --openstack-rc) OPENRC="${2:-}"; shift 2 ;;
     -h|--help) awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$0"; exit 0 ;;
     *) die "모르는 인자: $1 (-h 로 사용법)" ;;
   esac
@@ -127,6 +132,43 @@ else
   ok "등록 id=$REPO_ID"
 fi
 
+# ── (옵션) OpenStack 자격 + 인벤토리 동기화 ── (--openstack-rc 줄 때만) ────────
+CRED_DONE=0
+if [[ -n "$OPENRC" ]]; then
+  echo "[+] OpenStack 자격 + 인벤토리 동기화 (--openstack-rc)"
+  have=$(curl -fsS "$API/cloud-credentials" -H "Authorization: Bearer $MUS" 2>/dev/null \
+    | python3 -c 'import sys,json; print(json.load(sys.stdin).get("total",0))' 2>/dev/null || echo 0)
+  if [[ "${have:-0}" -gt 0 ]]; then
+    skip "자격 이미 등록됨 (total=$have)"
+  else
+    [[ -r "$OPENRC" ]] || die "openrc 파일을 못 읽는다: $OPENRC"
+    say "openrc source — OpenStack 비밀번호를 입력하세요:"
+    set +u; source "$OPENRC"; set -u
+    [[ -n "${OS_PASSWORD:-}" ]] || die "OS_PASSWORD 가 비었다 — RC source 시 비번 입력이 필요하다(콘솔에서 실행)"
+    code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$API/cloud-credentials" \
+      -H "Authorization: Bearer $MUS" -H 'Content-Type: application/json' \
+      -d "{\"display_name\":\"openstack\",\"auth_type\":\"v3password\",
+           \"auth_url\":\"$OS_AUTH_URL\",\"username\":\"$OS_USERNAME\",\"password\":\"$OS_PASSWORD\",
+           \"project_id\":\"$OS_PROJECT_ID\",\"project_name\":\"$OS_PROJECT_NAME\",
+           \"user_domain_name\":\"${OS_USER_DOMAIN_NAME:-Default}\",\"project_domain_id\":\"${OS_PROJECT_DOMAIN_ID:-default}\",
+           \"region\":\"${OS_REGION_NAME:-RegionOne}\",\"interface\":\"${OS_INTERFACE:-public}\"}")
+    [[ "$code" =~ ^2 ]] || die "자격 등록 실패 (HTTP $code) — auth_url·비번 확인"
+    ok "자격 등록 (HTTP $code)"
+  fi
+  # 인벤토리 동기화: api 재기동(기동 60초 뒤 동기화) → /policies/image 가 찰 때까지 대기
+  docker compose restart api >/dev/null
+  say "인벤토리 동기화 대기(최대 ~3분)…"
+  inv=0
+  for i in $(seq 1 60); do
+    n=$(curl -fsS "$API/policies/image?platform=1" -H "Authorization: Bearer $MUS" 2>/dev/null \
+      | python3 -c 'import sys,json; print(len(json.load(sys.stdin).get("items",[])))' 2>/dev/null || echo 0)
+    [[ "${n:-0}" -gt 0 ]] && { inv=$n; break; }
+    sleep 3
+  done
+  if [[ "$inv" -gt 0 ]]; then ok "인벤토리 채워짐 (이미지 $inv 개)"; CRED_DONE=1
+  else say "⚠ 인벤토리가 아직 비어 있다 — 1~2분 뒤 policies/image 다시 확인(자격·네트워크 점검)"; fi
+fi
+
 # ── 결과 ────────────────────────────────────────────────────────────────────
 echo
 echo "========================================================"
@@ -137,4 +179,10 @@ echo "   저장소 id            : $REPO_ID   → env/config.env 의 REPO= 에 �
 echo
 echo "   mus_ = $MUS"
 echo "========================================================"
-echo " 남은 수동: 5(OpenStack 자격 등록) · 7(인벤토리 동기화) — RC 파일/순서 때문."
+if [[ -n "$OPENRC" && "$CRED_DONE" -eq 1 ]]; then
+  echo " 매니저 준비 완료 — OpenStack 자격·인벤토리까지. 남은 건 소스 등록·이동뿐."
+elif [[ -n "$OPENRC" ]]; then
+  echo " 자격/동기화를 시도했다 — 인벤토리가 비면 위 ⚠ 를 확인. 남은 건 소스 등록·이동."
+else
+  echo " 남은 수동: OpenStack 자격·인벤토리 동기화 — '--openstack-rc <경로>' 로 이 스크립트에 접을 수 있다."
+fi
