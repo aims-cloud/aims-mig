@@ -1,0 +1,40 @@
+# syntax=docker/dockerfile:1
+# CentOS 6 userspace is intentional: the generated binary must run on CentOS 6.
+FROM centos:6
+
+RUN sed -i \
+      -e 's|^mirrorlist=|#mirrorlist=|g' \
+      -e 's|^#baseurl=http://mirror.centos.org/centos/\$releasever|baseurl=http://vault.centos.org/6.10|g' \
+      /etc/yum.repos.d/CentOS-Base.repo \
+ && yum -y install centos-release-scl-rh centos-release-scl \
+ && rm -f /etc/yum.repos.d/CentOS-SCLo-*.repo \
+ && printf '%s\n' \
+      '[centos-sclo-sclo]' \
+      'name=CentOS-6.10 - SCLo sclo' \
+      'baseurl=http://vault.centos.org/6.10/sclo/$basearch/sclo/' \
+      'enabled=1' \
+      'gpgcheck=0' \
+      > /etc/yum.repos.d/CentOS-SCLo-scl.repo \
+ && printf '%s\n' \
+      '[centos-sclo-rh]' \
+      'name=CentOS-6.10 - SCLo rh' \
+      'baseurl=http://vault.centos.org/6.10/sclo/$basearch/rh/' \
+      'enabled=1' \
+      'gpgcheck=0' \
+      > /etc/yum.repos.d/CentOS-SCLo-scl-rh.repo \
+ && yum -y install devtoolset-7-gcc devtoolset-7-gcc-c++ make cmake wget tar which perl \
+ && yum clean all \
+ && rm -rf /var/cache/yum
+
+ARG RDKAFKA_VERSION=2.4.0
+RUN source /opt/rh/devtoolset-7/enable \
+ && cd /tmp \
+ && wget -q https://github.com/confluentinc/librdkafka/archive/refs/tags/v${RDKAFKA_VERSION}.tar.gz \
+ && tar -xzf v${RDKAFKA_VERSION}.tar.gz \
+ && cd librdkafka-${RDKAFKA_VERSION} \
+ && ./configure --prefix=/opt/librdkafka-${RDKAFKA_VERSION} --disable-ssl --disable-sasl --disable-lz4-ext \
+ && make -j"$(getconf _NPROCESSORS_ONLN)" \
+ && make install \
+ && rm -rf /tmp/librdkafka-${RDKAFKA_VERSION} /tmp/v${RDKAFKA_VERSION}.tar.gz
+
+WORKDIR /work

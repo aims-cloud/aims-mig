@@ -1,0 +1,53 @@
+[Unit]
+Description=mig-agent (migration/DR agent)
+Documentation=file:/opt/mig/agent/agent.conf
+# **Do not order this after cloud-final.service.** It reads as the right thing
+# - on a provisioned VM cloud-final is what drops the enrolment token and
+# agent.conf into place - but it makes systemd delete this unit's start job on
+# every boot after the first:
+#
+#   cloud-final.service   After=multi-user.target      (Ubuntu ships it so)
+#   mig-agent.service     After=cloud-final.service, WantedBy=multi-user.target
+#   -> multi-user.target -> mig-agent -> cloud-final -> multi-user.target
+#
+# Measured 2026-09-29 on a provisioned VM (migration 35), in its own words:
+#
+#   multi-user.target: Found ordering cycle on mig-agent.service/start
+#   multi-user.target: Found dependency on cloud-final.service/start
+#   multi-user.target: Job mig-agent.service/start deleted to break ordering
+#                      cycle starting with multi-user.target/start
+#
+# **The first boot hid it**: install.sh starts the agent explicitly there, so
+# the unit runs without multi-user.target ever enqueuing it. Every later boot -
+# including the reboot that ends a recovery - came up with `enabled` and
+# `inactive` and nothing in the unit's journal saying why. Which job systemd
+# deletes to break a cycle is its choice, so the same VM can survive one reboot
+# and lose the agent on the next.
+#
+# `cloud-init.target` is not a way out: it is `After=multi-user.target` too.
+#
+# Nothing is given up by dropping it. On a provisioned VM the token and
+# agent.conf are written by cloud-init's `write_files`, which runs in the
+# config stage - before this unit can matter on any later boot. On the first
+# boot install.sh does the start itself. And if the agent ever did start early,
+# `Restart=always` with `RestartSec=5` retries it rather than failing for good.
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=__ROOT__/bin/mig-agent run -c __ROOT__/agent.conf
+# The agent finishes the command it is running before it stops (one SIGTERM),
+# so the timeout is generous. A second signal makes it exit at once.
+KillSignal=SIGTERM
+TimeoutStopSec=300
+Restart=always
+RestartSec=5
+User=root
+Group=root
+# The agent runs portable programs that image and restore whole disks, so it
+# cannot be sandboxed away from the filesystem or from device nodes.
+WorkingDirectory=__ROOT__
+
+[Install]
+WantedBy=multi-user.target

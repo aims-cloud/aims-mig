@@ -1,0 +1,23 @@
+# 빌드 컨텍스트 = api/tofu-prov/  (TOFU_PROV.md "이미지 빌드")
+#
+# 허용 목록 방식이다. 이 디렉토리에는 provider 미러(plugins/, 9MB 이상)가
+# 있고 앞으로 다른 산출물이 더 놓일 수 있어서, 제외 목록 방식으로는 새 파일이 생길 때마다
+# 이미지에 샐 수 있다. provider 는 이미지에 굽지 않는다 — 현장에서 :ro 로 마운트한다(§5.8).
+
+# 1) 전부 제외
+*
+
+# 2) 이미지에 들어가는 것만 다시 포함
+!prov
+!tofu
+!tofu.rc
+
+# 3) 포함한 트리 안에서 다시 제외
+**/__pycache__
+**/*.pyc
+**/*.pyo
+**/.pytest_cache
+# 개발 중 생긴 provider 캐시·state 는 이미지에 넣지 않는다 (lock 파일은 넣는다)
+tofu/**/.terraform
+tofu/**/.terraform.tfstate*
+tofu/**/*.auto.tfvars.json

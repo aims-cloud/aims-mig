@@ -1,0 +1,7 @@
+{
+  "target": "local",
+  "schema": 1,
+  "providers": {},
+  "resource_type": "terraform_data",
+  "address": "terraform_data.vm"
+}

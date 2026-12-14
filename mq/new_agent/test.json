@@ -1,0 +1,65 @@
+{
+  "version": "2.0",
+  "id": 2345,
+  "target_agent_id": "511bbc94-1323-4fe4-9e9a-51959f82203c",
+  "cancel_ids": [1, 3],
+  "module": [
+    {
+      "name": "ZConLinuxCloudAgent",
+      "version": "7.0.1",
+      "location": "http://192.168.1.93:8000/module_repository/linux/ZConLinuxCloudAgent/v7.0.1/test.sh",
+      "sha256sum": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "format": "json"
+    },
+    {
+      "name": "zconmail",
+      "version": "1.0.1",
+      "location": "http://192.168.1.93:8000/module_repository/linux/zconmail/v1.0.1/test.sh",
+      "sha256sum": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  ],
+  "action": [
+    {
+      "index": 1,
+      "id": 1,
+      "module_name": "ZConLinuxCloudAgent",
+      "resources": [
+        {
+          "location": "http://192.168.1.93:8000/resources/linux/backup/backup.conf"
+        },
+        {
+          "location": "http://192.168.1.93:8000/resources/linux/backup/backupinfo.json"
+        }
+      ],
+      "run": [
+        "backup",
+        "driver=c:",
+        "repository_id=10"
+      ]
+    },
+    {
+      "index": 1,
+      "id": 2,
+      "module_name": "ZConLinuxCloudAgent",
+      "run": []
+    },
+    {
+      "index": 2,
+      "id": 3,
+      "module_name": "zconmail",
+      "resources": [
+        {
+          "location": "http://192.168.1.93:8000/resources/linux/mail/mail.conf"
+        }
+      ],
+      "run": [
+        "mail",
+        "to=admin@example.com"
+      ]
+    }
+  ],
+  "callback": {
+    "url": "http://192.168.1.93:8000/api/v1/agents/callback",
+    "file": "/tmp/a.json"
+  }
+}

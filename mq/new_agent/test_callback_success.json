@@ -1,0 +1,8 @@
+{
+  "id": 2345,
+  "agent_id": "511bbc94-1323-4fe4-9e9a-51959f82203c",
+  "action_id": 1,
+  "result": "success",
+  "format": "json",
+  "content": "{\"backup_id\":10,\"result\":\"ok\",\"path\":\"/tmp/output\"}"
+}

@@ -1,0 +1,77 @@
+# mig-agent 명령 kind -> 포터블 프로그램 매핑 (/opt/mig/agent/programs.conf)
+#
+# 형식: <명령 kind> = <bin/portable/ 아래 상대 경로> [고정 인자...]
+#   - 경로는 언제나 bin/portable/ 아래로 제한된다. 절대 경로·".." 로 빠져나가는
+#     값은 기동 시 거부된다(계획서 §5.1, 결정 D-B).
+#   - 실행 전에 일반 파일·심볼릭 링크 아님·소유자 root·group/other 쓰기 불가·
+#     bin/MANIFEST.sha256 해시 일치를 모두 검사한다. 하나라도 어긋나면 그 명령은
+#     실행하지 않고 실패로 ack 한다(큐를 막지 않는다).
+#   - 고정 인자는 여기에 쓴 대로 명령 payload 의 args 앞에 붙는다. payload 의
+#     인자는 절대 쪼개거나 해석하지 않고 배열 그대로 execve 에 넘긴다
+#     (셸을 거치지 않으므로 빈 문자열·공백·";"·"$(...)" 가 그대로 전달된다).
+#   - 여기에 없는 kind 는 "unknown kind" 로 ack + 실패 보고된다. ack 하지 않으면
+#     그 VM 의 큐 전체가 막힌다(계획서 §9 위험 5).
+#
+#   - `{payload_file}` 를 인자에 쓰면, agent 가 명령 payload 를
+#     work/<command_id>/payload.json 으로 써서 그 경로로 치환한다. 문서를 인자가
+#     아니라 **파일로** 받는 프로그램을 위한 것이다. payload 에 `spec` 이 있으면
+#     그 값만, 없으면 payload 전체를 쓴다. agent 는 내용을 고치지 않는다 —
+#     벤더 파서는 모르는 키는 무시하지만 아는 키의 타입이 틀리면 깨진다.
+#
+# kind 이름은 명령을 발행하는 rest-api 가 정한다. 2026-09-22 확정값은 아래 둘이고,
+# 프로그램은 **하나**다 - recovery 는 별도 바이너리가 아니라 하위 명령이다.
+
+backup.start   = zcon/ZConLinuxCloudAgent backup {payload_file}
+recovery.start = zcon/ZConLinuxCloudAgent recovery {payload_file}
+
+# **취소 (2026-10-12).** `POST /migrations/:id/stop` 이 DB 행만 바꾸고 VM 의 프로그램은
+# 계속 돌던 것을 닫는 자리다(실측 migration 41 — 정지 뒤에도 백업이 돌고 `nPercent` 는
+# 얼어붙은 채 keepalive 가 `dtProgressAt` 만 갱신해 **시각만 보면 영원히 정상처럼
+# 보였다**).
+#
+# **`.cancel` 로 끝나는 kind 는 agent 가 특별히 다룬다.** 명령은 직렬로 돌기 때문에
+# 백업이 도는 30분 동안은 다음 명령을 집어가지 않는다 — 큐에 취소가 들어와도 백업이
+# 끝난 뒤에 받으면 쓸모가 없다. 그래서 프로그램이 도는 동안 `GET /agent/v1/inbox/peek`
+# 로 **아무것도 바꾸지 않고** 큐를 보다가, 취소가 보이면 순서를 건너뛰어 즉시 돌린다.
+# (`/inbox` 를 폴링할 수는 없다 — `fetch` 가 호출마다 전달 횟수를 올리고 상한이 10 이라
+# 폴링 자체가 큐의 명령을 죽인다.)
+#
+# **작업 이름을 인자로 받는다.** 벤더는 `backup cancel job <job_name>` 형식이고,
+# 발행하는 쪽이 payload 의 args 에 그 이름을 넣는다. 아래 고정 인자 뒤에 붙는다.
+# 어느 명령을 취소하는지는 payload 의 `target_command_id` 로 집거나, 없으면 봉투의
+# `sRequestID` 가 같은 것으로 짝짓는다.
+#
+# 실측(2026-10-12): 취소 요청 뒤 1~2초에 프로그램이 `exit=2` 로 끝난다. 단 **NFS 가
+# 죽어 있으면 안 듣는다** — `.cancel` 표식을 폴링하는 방식이라 저장소가 멈추면 같이
+# 멈춘다(2026-09-30 실측).
+backup.cancel  = zcon/ZConLinuxCloudAgent backup cancel job
+
+# **복구 전 준비 2단계 (2026-09-30 실측으로 확정).** recovery 는 이 둘을 먼저 돌리고
+# 재부팅한 뒤에야 성립한다 — 복구 대상이 그 VM 자신의 OS 디스크이고, 프로그램은
+# 마운트된 파일시스템에 쓰지 않기 때문이다. 절차 전문은 PORTABLE_BACKUP_FACTS.md §7.9.
+#
+#   recoveryready  추가 디스크 중 마지막 것을 골라(파티션이 없으면 통째로 mkfs.ext4)
+#                  돌고 있는 루트를 그 위에 복제한다. 사람이 파티션을 나눌 필요가 없다.
+#   setupbootdisk  그 복제본을 다음 부팅 한 번만 기본으로 세운다(one-shot).
+#                  **끝나면 재부팅해야 한다** — 그래서 아래 payload 에 post_action 을 준다.
+#
+# **인자 `1` 은 그대로 둔다.** 벤더 확인으로 플래그이고(2026-09-30), 디스크는 프로그램이
+# `ZConverter device name(Last)` 로 마지막 것을 고른다. `recovery` 와 달리 payload 문서를
+# 받지 않으므로 `{payload_file}` 를 쓰지 않는다 — payload 는 봉투용이고 `{}` 로도 된다.
+#
+# **`recovery` 접두어를 붙이면 안 된다.** `ZConLinuxCloudAgent recovery recoveryready 1`
+# 은 `usage: ... recovery recoveryinfo.json ...` 로 거부된다(실측). 최상위 서브커맨드다.
+
+recoveryready.start = zcon/ZConLinuxCloudAgent recoveryready 1
+setupbootdisk.start = zcon/ZConLinuxCloudAgent setupbootdisk 1
+
+# 위 값은 **v2 바이너리(build 5005)** 기준이다. recovery 가 인자로 준 경로를 읽는다는
+# 것을 실측으로 확인했다(PORTABLE_BACKUP_FACTS.md §6.3).
+#
+# **옛 v1 빌드(v7.1 b1003)를 돌려야 한다면 recovery 줄을 이렇게 바꾼다:**
+#
+#   recovery.start = zcon/ZConLinuxCloudAgent recovery {payload_file:/recoveryinfo_v2}
+#
+# v1 의 recovery 는 인자를 무시하고 `/recoveryinfo_v2` 를 읽기 때문이다(같은 문서 §3.1).
+# 위치를 지정하지 않으면 agent 가 프로그램이 보지도 않는 곳에 문서를 쓰고, 실행은
+# "recovery 정보 파일 없음" 으로 실패한다 - 이미 "시작했다" 를 보고한 뒤에.

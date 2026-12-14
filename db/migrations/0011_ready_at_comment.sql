@@ -1,0 +1,45 @@
+-- rest-api — `migration_target.dtReadyAt` 의 COMMENT 를 실제 동작에 맞게 넓힌다. 2026-09-30
+--
+-- migrate-applied-if: SELECT COUNT(*) FROM information_schema.columns
+--   WHERE table_schema = DATABASE() AND table_name = 'migration_target'
+--     AND column_name = 'dtReadyAt' AND column_comment LIKE '%복구 완료 판정%'
+--
+-- (위 주석은 scripts/first_run.sh 의 migrate 단계가 읽는 판정식이다. COMMENT 내용으로
+--  판정한다 — 칼럼은 0001 부터 있고 바뀌는 것은 설명뿐이다.)
+--
+-- 왜 필요한가 — **주석이 실제와 다르다. 그리고 그 어긋남이 오늘 한 번 사람을 헷갈리게 했다.**
+--
+-- 0001 은 이 칼럼을 `'/report/v1/ready 수신 시각'` 으로 적었다. 그때는 맞았다 — `/ready` 가
+-- 이 값을 쓰는 유일한 경로였다.
+--
+-- 2026-09-30 에 경로가 둘이 됐다:
+--
+--   report/routes.ts   `/ready` 처리 → `/ready` 수신 시각
+--   migrate/service.ts `tryCloseRecovered()` → 완료 두 신호가 모인 시각
+--
+-- 그리고 **이 제품의 주 복구 흐름에서 `/ready` 는 구조적으로 오지 않는다.** 복구된 VM 은
+-- 일부러 다른 파일시스템(복제본)으로 부팅하므로, `/ready` 를 촉발할 기록(`state/jobs/…`)이
+-- 부팅한 루트에 아예 없다. 그래서 agent 는 `/register` 를 부르고 rest-api 가 그것과
+-- `recovery.start complete` 를 묶어 완료로 판정한다.
+--
+-- 즉 **제품 경로로 성공한 target 의 `dtReadyAt` 은 전부 `/ready` 가 아닌 쪽에서 채워진다.**
+-- 옛 주석대로 읽으면 "그럼 이 값은 왜 채워져 있나" 가 설명되지 않는다 — 2026-09-30 에
+-- 실제로 그 혼동이 있었다(`migration 40` 의 `dtReadyAt` 을 보고 `/ready` 가
+-- 온 것으로 읽었는데, 오지 않았다).
+--
+-- **두 경로가 가리키는 사실은 같다** — "복원본이 준비됐다". 그래서 칼럼을 쪼개지 않고
+-- 설명만 넓힌다. 쪼개면 읽는 쪽이 둘 다 봐야 하고, 그 둘 중 하나가 늘 NULL 이다.
+--
+-- 0001 을 고치지 않는다. **이미 적용된 마이그레이션 파일은 되돌아가 고치지 않는다** —
+-- 그러면 파일과 살아 있는 DB 가 갈라지고, 어느 쪽이 사실인지 알 수 없게 된다. 새 파일로
+-- 바꿔야 양쪽이 같아진다(새로 만드는 환경은 0001 뒤에 이것이 돌아 같은 상태가 된다).
+--
+-- 되돌리기:
+--   ALTER TABLE `migration_target`
+--     MODIFY COLUMN `dtReadyAt` DATETIME(3) DEFAULT NULL
+--       COMMENT '/report/v1/ready 수신 시각';
+-- ---------------------------------------------------------------------------
+
+ALTER TABLE `migration_target`
+  MODIFY COLUMN `dtReadyAt` DATETIME(3) DEFAULT NULL
+    COMMENT '복원본이 준비된 시각 — /report/v1/ready 수신 또는 복구 완료 판정. 주 경로는 후자다';

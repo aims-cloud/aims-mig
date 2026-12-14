@@ -1,0 +1,9 @@
+{
+  "target": "openstack",
+  "schema": 1,
+  "providers": {
+    "registry.opentofu.org/terraform-provider-openstack/openstack": "3.4.0"
+  },
+  "resource_type": "openstack_compute_instance_v2",
+  "address": "openstack_compute_instance_v2.vm"
+}

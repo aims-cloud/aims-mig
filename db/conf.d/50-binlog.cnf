@@ -1,0 +1,8 @@
+# Debezium CDC 용 binlog
+[mariadb]
+server_id                  = 1          # 이 서버 고유값. 커넥터의 database.server.id(CDC_SERVER_ID) 와 달라야 한다
+log_bin                    = mariadb-bin
+binlog_format              = ROW
+binlog_row_image           = FULL
+binlog_expire_logs_seconds = 864000     # 10일. 캡처 대상 보존 기간보다 길어야 한다 (CDC 는 현재 휴면)
+# log_bin_compress 는 기본 OFF 유지 (Debezium 은 압축 binlog 미지원)

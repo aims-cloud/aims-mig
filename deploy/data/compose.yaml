@@ -1,0 +1,180 @@
+# 운영: 데이터 계층 (기본 = db, rabbitmq / compose profile `cdc` = kafka, kafka-connect, cdc-init)
+# 데이터를 보관하는 서비스. 앱 계층(deploy/app)과 같은 VM 에 둘 수도, 전용 VM 으로 분리할 수도 있다.
+# 기본은 관리 VM 1대에 두 계층을 함께 둔다. Kafka 를 켜면 이 계층에 뜨고, 앱 계층은 Kafka 를 쓰지 않는다.
+# Kafka 브로커는 compose 내부 네트워크 전용(호스트 포트 없음). kafka-connect REST 만 127.0.0.1 에 연다.
+#
+# 포트는 BIND_ADDR(사설 IP) 에만 연다. Docker 가 연 포트는 ufw 등 호스트 방화벽 규칙을 우회하므로
+# 0.0.0.0 으로 열면 방화벽 설정과 무관하게 외부에 노출된다.
+
+services:
+  db:
+    image: ${REGISTRY}/db:${TAG}
+    build:
+      context: ../../db
+      target: server
+    environment:
+      MARIADB_ROOT_PASSWORD: ${DB_ROOT_PASSWORD}
+      MARIADB_ROOT_HOST: localhost # root 는 컨테이너 내부에서만 접속 가능
+      # DB 는 init/10-, 20- 스키마가 CREATE DATABASE 로 직접 만든다 (MARIADB_DATABASE 미사용).
+      # 아래 두 값은 90-users.sh 의 GRANT 대상이며, 스키마 파일의 DB 이름과 일치해야 한다.
+      API_DB_NAME: ${API_DB_NAME}
+      MQ_DB_NAME: ${MQ_DB_NAME}
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      # MQ 서버 역할별 계정 (90-users.sh 가 생성). 비워 두면 그 계정만 만들지 않는다.
+      MIG_MIGRATE_DB_USER: ${MIG_MIGRATE_DB_USER:-}
+      MIG_MIGRATE_DB_PASSWORD: ${MIG_MIGRATE_DB_PASSWORD:-}
+      MIG_WORKER_DB_USER: ${MIG_WORKER_DB_USER:-}
+      MIG_WORKER_DB_PASSWORD: ${MIG_WORKER_DB_PASSWORD:-}
+      MIG_READONLY_DB_USER: ${MIG_READONLY_DB_USER:-}
+      MIG_READONLY_DB_PASSWORD: ${MIG_READONLY_DB_PASSWORD:-}
+      # kafka-connect 가 binlog 를 읽는 CDC 계정 (90-users.sh 가 생성). binlog 설정은 이미지의 conf.d 에 포함
+      CDC_DB_USER: ${CDC_DB_USER}
+      CDC_DB_PASSWORD: ${CDC_DB_PASSWORD}
+    ports:
+      - "${BIND_ADDR:-127.0.0.1}:3306:3306"
+    volumes:
+      - db-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  rabbitmq:
+    image: rabbitmq:4-management-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD}
+    ports:
+      - "${BIND_ADDR:-127.0.0.1}:5672:5672"
+      - "127.0.0.1:15672:15672" # 관리 UI 는 SSH 터널로만 접속
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  # --- CDC: job_event_outbox → kafka-connect → kafka ---
+  # 개발 구성(루트 compose.yaml)과 같은 값이다. 한쪽을 고치면 다른 쪽도 고친다.
+  #
+  # ■ 기본 구성에서 뺀 이유 (2026-09-21)
+  #   2026-09-18 설계 변경으로 VM 의 보고가 rest-api 로 직접 가면서 job 이벤트(mig.job.events)를
+  #   읽는 쪽이 없어졌다. 그래서 kafka · kafka-connect · cdc-init 은 compose profile `cdc` 로
+  #   묶어 기본 `up` 에서 뺐다. **파일과 설정은 지우지 않는다.**
+  #   재도입 조건: 다른 MDC 연동 · 외부 클라우드 · 감사 로그.
+  #
+  # ■ 지금은 **휴면**이다 (2026-09-21 이름 변경 증분)
+  #   커넥터가 캡처하던 job_event_outbox 테이블이 outbox 폐기로 사라졌다. profile 을 켜면
+  #   cdc-init 은 없는 테이블을 캡처하려다 실패한다. 재도입할 때 캡처 대상부터 다시 정한다.
+  #   커넥터 JSON(./cdc)은 CDC_OUTBOX.md §4.2 블록과 바이트가 같아야 해서
+  #   (register_connector.py --check-doc) 아직 옛 이름(zm-job-events)이다 — 문서와 함께 바꾼다.
+  #
+  # ■ 다시 켜는 법 (deploy/data 디렉토리에서. 셋이 한 묶음이라 profile 하나로 같이 뜬다)
+  #   docker compose --profile cdc up -d
+  #   docker compose --profile cdc ps -a     # cdc-init 은 Exited (0) 이 정상
+  #   켜기 전에 .env 의 KAFKA_CLUSTER_ID · CDC_DB_USER · CDC_DB_PASSWORD 를 채운다.
+  #   점검은 scripts/stack.sh --prod --cdc verify.
+  #
+  # ■ profile 을 꺼도 남겨 두는 것: db 의 CDC_DB_USER / CDC_DB_PASSWORD (mig_cdc 계정은 db 볼륨
+  #   최초 생성 시에만 만들어진다), db 이미지의 ROW binlog 설정, kafka-data 볼륨 선언.
+  kafka:
+    profiles: ["cdc"]
+    image: ${KAFKA_IMAGE:-apache/kafka:4.1.0}
+    environment:
+      # 단일 노드 KRaft (broker + controller)
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      # 볼륨 포맷에 기록되는 값. profile 이 꺼져 있어도 compose 가 돌도록 :? (required) 를 쓰지
+      # 않는다 — compose 는 profile 로 걸러내기 **전에** 파일 전체를 보간하므로 :? 를 두면 CDC 를
+      # 끈 설치에서도 모든 docker compose 명령이 멈춘다(실측). 빈 값 점검은 배포 절차
+      # 와 scripts/stack.sh --cdc 가 대신한다. 생성 방법은 .env.example.
+      CLUSTER_ID: ${KAFKA_CLUSTER_ID:-}
+      KAFKA_HEAP_OPTS: ${KAFKA_HEAP_OPTS:--Xms256m -Xmx512m}
+    # ports 없음: 브로커는 compose 내부 네트워크 전용
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD", "/opt/kafka/bin/kafka-broker-api-versions.sh", "--bootstrap-server", "localhost:9092"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    restart: unless-stopped
+
+  kafka-connect:
+    profiles: ["cdc"] # kafka 와 같은 이유로 기본 구성에서 제외 (위 "CDC" 주석)
+    image: ${CONNECT_IMAGE:-quay.io/debezium/connect:3.6.0.Final}
+    environment:
+      BOOTSTRAP_SERVERS: kafka:9092
+      # 워커 그룹·내부 토픽 이름. 오프셋이 이 토픽에 있으므로 운영 중 바꾸지 않는다.
+      # 2026-09-21 이름 변경으로 zm-connect* → mig-connect* (아직 운영에 들어가지 않았다)
+      GROUP_ID: mig-connect
+      CONFIG_STORAGE_TOPIC: mig-connect_configs
+      OFFSET_STORAGE_TOPIC: mig-connect_offsets
+      STATUS_STORAGE_TOPIC: mig-connect_statuses
+      KEY_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      VALUE_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      CONNECT_KEY_CONVERTER_SCHEMAS_ENABLE: "true"
+      CONNECT_VALUE_CONVERTER_SCHEMAS_ENABLE: "true"
+      CONFIG_STORAGE_REPLICATION_FACTOR: 1
+      OFFSET_STORAGE_REPLICATION_FACTOR: 1
+      STATUS_STORAGE_REPLICATION_FACTOR: 1
+      HEAP_OPTS: ${CONNECT_HEAP_OPTS:--Xms256m -Xmx1G}
+    ports:
+      - "127.0.0.1:${CONNECT_PORT:-48083}:8083" # 운영자 점검용 REST, VM 밖 공개 안 함
+    depends_on:
+      kafka:
+        condition: service_healthy
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8083 && printf 'GET /connectors HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q ' 200 ' <&3"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      start_period: 60s
+    restart: unless-stopped
+
+  # 커넥터를 PUT 으로 등록하고 RUNNING 이면 종료 (Exited (0) 이 정상). 지금은 휴면이다(위 참고).
+  # 이름·토픽에 설치별 접미사를 붙이지 않는다.
+  # 재등록: docker compose --profile cdc run --rm cdc-init
+  cdc-init:
+    profiles: ["cdc"] # kafka 와 같은 이유로 기본 구성에서 제외 (위 "CDC" 주석)
+    image: ${CDC_INIT_IMAGE:-python:3.12-alpine}
+    command: ["python3", "/cdc/register_connector.py"]
+    environment:
+      CONNECT_URL: http://kafka-connect:8083
+      CDC_SERVER_ID: ${CDC_SERVER_ID:-184055}
+      CDC_DB_USER: ${CDC_DB_USER}
+      CDC_DB_PASSWORD: ${CDC_DB_PASSWORD}
+      CDC_DB_HOST: db
+      CDC_DB_PORT: "3306"
+      CDC_BOOTSTRAP: kafka:9092
+    volumes:
+      - ./cdc:/cdc:ro
+    depends_on:
+      kafka-connect:
+        condition: service_healthy
+      db:
+        condition: service_healthy
+    restart: "no"
+
+volumes:
+  db-data:
+  rabbitmq-data:
+  kafka-data:

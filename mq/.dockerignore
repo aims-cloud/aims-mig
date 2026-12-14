@@ -1,0 +1,8 @@
+# mq/ 에는 빌드와 무관한 대용량 자산이 들어 있다 (kafka/, *_source.tar.gz, new_agent/ — 합쳐 3GB 이상).
+# 하나씩 제외하면 자산이 추가될 때마다 빠뜨리므로, Dockerfile 이 COPY 하는 것만 허용한다.
+*
+!package.json
+!package-lock.json
+!tsconfig.json
+!src
+!src/**

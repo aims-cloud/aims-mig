@@ -1,0 +1,5 @@
+# mig_mq_server (v2) runtime dependencies
+PyMySQL
+fastapi
+cryptography   # AES-256-GCM for agent secrets / credentials / OpenTofu state at rest (core/secretbox.py)
+uvicorn        # ASGI server: uvicorn mig_mq_server.api.main:create_app --factory

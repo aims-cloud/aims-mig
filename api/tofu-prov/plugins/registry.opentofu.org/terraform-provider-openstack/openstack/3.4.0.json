@@ -1,0 +1,11 @@
+{
+  "archives": {
+    "linux_amd64": {
+      "hashes": [
+        "h1:MVSoVvhjbu7s1pfYfsiYED8A++XfAoyOlSX1x9PW68E=",
+        "zh:11b3c88e24197a29b13cf5ab41771944bd16707b561645323e8cbb4f1da00b7b"
+      ],
+      "url": "terraform-provider-openstack_3.4.0_linux_amd64.zip"
+    }
+  }
+}
