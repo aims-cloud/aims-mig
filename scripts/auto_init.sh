@@ -6,6 +6,7 @@
 #   mgt_  MQ operator 키 발급 → env/root.env 의 MIG_CMD_API_KEY 기입 + /root/mgt_cmd_key.txt → api 재기동
 #   repo  저장소를 API(/repositories)에 등록 → id 출력
 #   config env/config.env 생성·채움(API·TOKEN·REPO·REPO_PATH, 자격 있으면 PLATFORM) — IMAGE·NETWORK 만 사람이
+#         (인벤토리 있으면 끝에 IMAGE 개수·고르는 명령과 NETWORK 후보를 안내하고, 네트워크가 1개면 자동 기입)
 #   (옵션) --openstack-rc 를 주면: OpenStack 자격 등록 + 인벤토리 동기화까지 이어서 한다
 #
 # **멱등하다.** 이미 끝난 단계는 [건너뜀]. 끝에 두 토큰 파일 위치와 mus_ 원문·저장소 id 를 보여준다.
@@ -185,12 +186,12 @@ fi
 # 자격을 등록했으면 PLATFORM), 사람이 골라야 하는 **IMAGE·NETWORK 만 비워** 둔다.
 echo "[7] 시연 config.env"
 CFG="env/config.env"
+# PLATFORM id — 자격을 등록했으면 1개 나온다(없으면 빈 값). 아래 7-b 도 이 값을 쓴다.
+PLAT=$(curl -fsS "$API/platforms" -H "Authorization: Bearer $MUS" 2>/dev/null \
+  | python3 -c 'import sys,json; its=json.load(sys.stdin).get("items",[]); print(its[0]["id"] if its else "")' 2>/dev/null || true)
 if [[ -f "$CFG" ]]; then
   skip "$CFG 이미 있음 — 값은 건드리지 않는다(사람이 채운 IMAGE·NETWORK 보존)"
 else
-  # 자격을 등록했으면 PLATFORM id 를 읽어 채운다(없으면 비워 둔다).
-  PLAT=$(curl -fsS "$API/platforms" -H "Authorization: Bearer $MUS" 2>/dev/null \
-    | python3 -c 'import sys,json; its=json.load(sys.stdin).get("items",[]); print(its[0]["id"] if its else "")' 2>/dev/null || true)
   cp env/config.env.example "$CFG"
   # IMAGE·NETWORK·SOURCE 는 예시의 타 환경 값이 남으면 늦게 실패하므로 비운다(사람이 채운다).
   sed -i \
@@ -210,6 +211,22 @@ else
   fi
 fi
 
+# ── 7-b. IMAGE·NETWORK 고르기 도움 (인벤토리가 있을 때만) ──────────────────────
+# 이미지는 수십 개가 될 수 있어 **덤프하지 않는다** — 개수와 고르는 명령만 보여준다(아래 요약).
+# 네트워크는 적으니 나열하고, **딱 1개면 config.env 의 빈 NETWORK 에 자동 기입**한다.
+NET_LIST=""; NIMG=""
+if [[ -n "$PLAT" ]]; then
+  NET_LIST=$(curl -fsS "$API/policies/network?platform=$PLAT" -H "Authorization: Bearer $MUS" 2>/dev/null \
+    | python3 -c 'import sys,json; print("\n".join(i.get("name","") for i in json.load(sys.stdin).get("items",[]) if i.get("name")))' 2>/dev/null || true)
+  NIMG=$(curl -fsS "$API/policies/image?platform=$PLAT" -H "Authorization: Bearer $MUS" 2>/dev/null \
+    | python3 -c 'import sys,json; print(len(json.load(sys.stdin).get("items",[])))' 2>/dev/null || true)
+  net_n=$(printf '%s\n' "$NET_LIST" | grep -c . || true)
+  if [[ "${net_n:-0}" -eq 1 && -f "$CFG" ]] && grep -qE '^NETWORK=$' "$CFG"; then
+    sed -i "s|^NETWORK=.*|NETWORK=$NET_LIST|" "$CFG"
+    ok "NETWORK 자동 기입: $NET_LIST (후보가 1개뿐이라 모호하지 않음)"
+  fi
+fi
+
 # ── 결과 ────────────────────────────────────────────────────────────────────
 # 필수 값은 =테두리+여백으로 하나씩 띄운다 — 사진처럼 한 줄에 흘러가 놓치지 않게.
 echo
@@ -222,6 +239,19 @@ framed "mgt_ (MQ CMD 키)              파일: $MGT_FILE · env/root.env 에 기
 echo "  저장소 id = $REPO_ID   ·   env/config.env = 생성됨(API·TOKEN·REPO 채움)"
 echo "$RULE"
 echo
+# IMAGE·NETWORK 고르기 — 인벤토리가 있을 때만. 이미지는 많을 수 있어 덤프하지 않고 개수+명령만.
+if [[ -n "$NIMG" ]]; then
+  echo " [config.env 에 채울 IMAGE·NETWORK]"
+  net_n=$(printf '%s\n' "$NET_LIST" | grep -c . || true)
+  if [[ "${net_n:-0}" -eq 1 ]]; then
+    echo "   NETWORK = $NET_LIST   (후보 1개 → 이미 자동 기입)"
+  elif [[ "${net_n:-0}" -gt 1 ]]; then
+    echo "   NETWORK 후보: $(echo $NET_LIST)   → 매니저·대상이 서로 닿는 망으로 골라 넣어라"
+  fi
+  echo "   IMAGE : 총 ${NIMG}개 — 소스 OS·부팅모드(UEFI/BIOS) 맞는 uuid 를 골라 넣어라(이름에 uefi/bios 표시됨):"
+  echo "     curl -sS '$API/policies/image?platform=$PLAT' -H \"Authorization: Bearer \$(sudo cat $MUS_FILE)\""
+  echo
+fi
 if [[ -n "$OPENRC" && "$CRED_DONE" -eq 1 ]]; then
   echo " 매니저 준비 완료 — 자격·인벤토리까지. 남은 건: ① 소스 등록  ② config.env 의 IMAGE·NETWORK 채우기  ③ 이동."
 elif [[ -n "$OPENRC" ]]; then
