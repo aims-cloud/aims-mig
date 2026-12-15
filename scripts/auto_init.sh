@@ -4,6 +4,7 @@
 #   NFS   저장소 export
 #   mus_  rest-api 관리자 토큰 발급 → /root/mus_token.txt · test/token 저장
 #   mgt_  MQ operator 키 발급 → env/root.env 의 MIG_CMD_API_KEY 기입 + /root/mgt_cmd_key.txt → api 재기동
+#   gid   호스트 docker 그룹 gid → env/root.env 의 DOCKER_GID 기입(소켓 권한) → api 재생성
 #   repo  저장소를 API(/repositories)에 등록 → id 출력
 #   config env/config.env 생성·채움(API·TOKEN·REPO·REPO_PATH, 자격 있으면 PLATFORM) — IMAGE·NETWORK 만 사람이
 #         (인벤토리 있으면 끝에 IMAGE 개수·고르는 명령과 NETWORK 후보를 안내하고, 네트워크가 1개면 자동 기입)
@@ -118,6 +119,31 @@ else
 fi
 if [[ -n "${MGT:-}" ]]; then
   printf '%s' "$MGT" | sudo tee "$MGT_FILE" >/dev/null && sudo chmod 600 "$MGT_FILE"
+fi
+
+# ── 5. DOCKER_GID (호스트 docker 그룹 gid) → env/root.env ────────────────────
+# rest-api 가 tofu-prov 컨테이너를 **호스트 docker 소켓**으로 띄운다. compose 의
+# group_add 기본값은 988 인데, 호스트 docker gid 가 다르면 소켓 권한이 없어
+# provisioning 이 "컨테이너를 만들지 못했다(/var/run/docker.sock 권한 없음)"로 실패한다.
+# setup.sh 경로는 이 값을 안 맞춘다(deploy/site/install.sh 만 했다) — 여기서 맞춘다.
+echo "[5] DOCKER_GID (호스트 docker 그룹)"
+HGID=$(getent group docker | cut -d: -f3 || true)
+if [[ -z "$HGID" ]]; then
+  skip "호스트에 docker 그룹이 없다 — 건너뜀"
+else
+  cur=$(grep -E '^DOCKER_GID=' env/root.env | tail -1 | cut -d= -f2 || true)
+  if [[ "$cur" == "$HGID" ]]; then
+    skip "이미 DOCKER_GID=$HGID"
+  else
+    # env/root.env 는 실파일(.env 심링크가 아님) — sed 해도 링크 안 깨진다.
+    if grep -qE '^#?DOCKER_GID=' env/root.env; then
+      sed -i "s|^#\?DOCKER_GID=.*|DOCKER_GID=$HGID|" env/root.env
+    else
+      printf 'DOCKER_GID=%s\n' "$HGID" >> env/root.env
+    fi
+    docker compose up -d api >/dev/null 2>&1 || true
+    ok "DOCKER_GID=$HGID 기입 + api 재생성 (compose 기본 988 → 호스트값)"
+  fi
 fi
 
 # ── 6. 저장소 API 등록 ──────────────────────────────────────────────────────
