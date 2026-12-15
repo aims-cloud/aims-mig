@@ -1,18 +1,19 @@
 #!/usr/bin/env bash
-# demo_init.sh — setup.sh 뒤에 1회. 설치 후 수동이던 초기화를 한 번에 접는다.
+# auto_init.sh — setup.sh 뒤에 1회. 설치 후 수동이던 초기화를 한 번에 접는다.
 #
 #   NFS   저장소 export
 #   mus_  rest-api 관리자 토큰 발급 → /root/mus_token.txt · test/token 저장
 #   mgt_  MQ operator 키 발급 → env/root.env 의 MIG_CMD_API_KEY 기입 + /root/mgt_cmd_key.txt → api 재기동
 #   repo  저장소를 API(/repositories)에 등록 → id 출력
+#   config env/config.env 생성·채움(API·TOKEN·REPO·REPO_PATH, 자격 있으면 PLATFORM) — IMAGE·NETWORK 만 사람이
 #   (옵션) --openstack-rc 를 주면: OpenStack 자격 등록 + 인벤토리 동기화까지 이어서 한다
 #
 # **멱등하다.** 이미 끝난 단계는 [건너뜀]. 끝에 두 토큰 파일 위치와 mus_ 원문·저장소 id 를 보여준다.
 #
 # 사용법:
-#   scripts/demo_init.sh --ip <관리 VM IP> --subnet <소스 대역> [--openstack-rc <openrc.sh 경로>]
-#   예:  scripts/demo_init.sh --ip 192.0.2.10 --subnet 192.0.2.0/24
-#        scripts/demo_init.sh --ip 192.0.2.10 --subnet 192.0.2.0/24 --openstack-rc /root/openrc.sh
+#   scripts/auto_init.sh --ip <관리 VM IP> --subnet <소스 대역> [--openstack-rc <openrc.sh 경로>]
+#   예:  scripts/auto_init.sh --ip 192.0.2.10 --subnet 192.0.2.0/24
+#        scripts/auto_init.sh --ip 192.0.2.10 --subnet 192.0.2.0/24 --openstack-rc /root/openrc.sh
 #   (MGR 환경변수가 있으면 --ip 생략 가능)
 #
 # **--openstack-rc 는 콘솔에서(사람이) 돌려라** — RC 를 source 할 때 OpenStack 비밀번호를
@@ -32,6 +33,15 @@ ok()  { printf '  ✓ %s\n' "$*"; }
 skip(){ printf '  · [건너뜀] %s\n' "$*"; }
 die() { printf '✗ %s\n' "$*" >&2; exit 1; }
 
+RULE='========================================================================'
+# framed "제목" "값" ["안내"] — 필수 값을 =테두리+여백으로 띄워 찍는다.
+# 색(ANSI)을 쓰지 않는다: 터미널·로케일마다 깨져 오히려 더 지저분해진다(사용자 지정 2026-12-15).
+framed() {
+  printf '\n%s\n  %s\n\n      %s\n' "$RULE" "$1" "$2"
+  [[ -n "${3:-}" ]] && printf '\n  %s\n' "$3"
+  printf '%s\n\n' "$RULE"
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --ip)          IP="${2:-}"; shift 2 ;;
@@ -50,7 +60,7 @@ cd "$ROOT"
 
 API="http://$IP:3000/api/v1"
 
-echo "demo_init — 관리 VM $IP · 소스 대역 $SUBNET"
+echo "auto_init — 관리 VM $IP · 소스 대역 $SUBNET"
 echo
 
 # ── 2. 저장소(NFS) export ───────────────────────────────────────────────────
@@ -169,20 +179,53 @@ if [[ -n "$OPENRC" ]]; then
   else say "⚠ 인벤토리가 아직 비어 있다 — 1~2분 뒤 policies/image 다시 확인(자격·네트워크 점검)"; fi
 fi
 
-# ── 결과 ────────────────────────────────────────────────────────────────────
-echo
-echo "========================================================"
-echo " demo_init 완료 — 저장한 것"
-echo "   mus_ (rest-api 토큰) : $MUS_FILE · test/token"
-echo "   mgt_ (MQ CMD 키)     : $MGT_FILE  (env/root.env 에도 기입)"
-echo "   저장소 id            : $REPO_ID   → env/config.env 의 REPO= 에 넣는다"
-echo
-echo "   mus_ = $MUS"
-echo "========================================================"
-if [[ -n "$OPENRC" && "$CRED_DONE" -eq 1 ]]; then
-  echo " 매니저 준비 완료 — OpenStack 자격·인벤토리까지. 남은 건 소스 등록·이동뿐."
-elif [[ -n "$OPENRC" ]]; then
-  echo " 자격/동기화를 시도했다 — 인벤토리가 비면 위 ⚠ 를 확인. 남은 건 소스 등록·이동."
+# ── 7. 시연용 config.env 생성 (control.sh·migrate_full.sh 가 읽는 값) ──────────
+# clone 에는 env/config.env 가 없다(gitignore). 없으면 control.sh 의 CAN_ACT 이 꺼져
+# TUI 에서 신규 작업(n)이 막힌다. **아는 값은 여기서 채우고**(API·TOKEN·REPO·REPO_PATH,
+# 자격을 등록했으면 PLATFORM), 사람이 골라야 하는 **IMAGE·NETWORK 만 비워** 둔다.
+echo "[7] 시연 config.env"
+CFG="env/config.env"
+if [[ -f "$CFG" ]]; then
+  skip "$CFG 이미 있음 — 값은 건드리지 않는다(사람이 채운 IMAGE·NETWORK 보존)"
 else
-  echo " 남은 수동: OpenStack 자격·인벤토리 동기화 — '--openstack-rc <경로>' 로 이 스크립트에 접을 수 있다."
+  # 자격을 등록했으면 PLATFORM id 를 읽어 채운다(없으면 비워 둔다).
+  PLAT=$(curl -fsS "$API/platforms" -H "Authorization: Bearer $MUS" 2>/dev/null \
+    | python3 -c 'import sys,json; its=json.load(sys.stdin).get("items",[]); print(its[0]["id"] if its else "")' 2>/dev/null || true)
+  cp env/config.env.example "$CFG"
+  # IMAGE·NETWORK·SOURCE 는 예시의 타 환경 값이 남으면 늦게 실패하므로 비운다(사람이 채운다).
+  sed -i \
+    -e "s|^API=.*|API=$API|" \
+    -e "s|^REPO=.*|REPO=$REPO_ID|" \
+    -e "s|^REPO_PATH=.*|REPO_PATH=$IP:$REPO_PATH|" \
+    -e "s|^REPO_MOUNT_PATH=.*|REPO_MOUNT_PATH=$MOUNT_PATH|" \
+    -e "s|^IMAGE=.*|IMAGE=|" \
+    -e "s|^NETWORK=.*|NETWORK=|" \
+    -e "s|^SOURCE=.*|SOURCE=|" \
+    "$CFG"
+  [[ -n "$PLAT" ]] && sed -i "s|^PLATFORM=.*|PLATFORM=$PLAT|" "$CFG"
+  if [[ -n "$PLAT" ]]; then
+    ok "$CFG 생성 (API·TOKEN·REPO·PLATFORM=$PLAT 채움) — 남은 건 IMAGE·NETWORK"
+  else
+    ok "$CFG 생성 (API·TOKEN·REPO 채움) — PLATFORM·IMAGE·NETWORK 는 자격 등록 후 직접"
+  fi
+fi
+
+# ── 결과 ────────────────────────────────────────────────────────────────────
+# 필수 값은 =테두리+여백으로 하나씩 띄운다 — 사진처럼 한 줄에 흘러가 놓치지 않게.
+echo
+echo "$RULE"
+echo "  auto_init 완료 — 아래 값들을 보관하라"
+framed "mus_ (rest-api 관리자 토큰)   파일: $MUS_FILE · test/token" \
+       "$MUS"
+framed "mgt_ (MQ CMD 키)              파일: $MGT_FILE · env/root.env 에 기입" \
+       "${MGT:-(env/root.env 의 기존 값 유지)}"
+echo "  저장소 id = $REPO_ID   ·   env/config.env = 생성됨(API·TOKEN·REPO 채움)"
+echo "$RULE"
+echo
+if [[ -n "$OPENRC" && "$CRED_DONE" -eq 1 ]]; then
+  echo " 매니저 준비 완료 — 자격·인벤토리까지. 남은 건: ① 소스 등록  ② config.env 의 IMAGE·NETWORK 채우기  ③ 이동."
+elif [[ -n "$OPENRC" ]]; then
+  echo " 자격/동기화를 시도했다 — 인벤토리가 비면 위 ⚠ 확인. 남은 건: ① 소스 등록  ② config.env 의 IMAGE·NETWORK  ③ 이동."
+else
+  echo " 남은 수동: OpenStack 자격·인벤토리 동기화 — '--openstack-rc <경로>' 로 접을 수 있다. (그 뒤 config.env 의 IMAGE·NETWORK 채우기)"
 fi
