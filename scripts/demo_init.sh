@@ -11,8 +11,8 @@
 #
 # 사용법:
 #   scripts/demo_init.sh --ip <관리 VM IP> --subnet <소스 대역> [--openstack-rc <openrc.sh 경로>]
-#   예:  scripts/demo_init.sh --ip 192.168.3.167 --subnet 192.168.3.0/24
-#        scripts/demo_init.sh --ip 192.168.3.167 --subnet 192.168.3.0/24 --openstack-rc /root/openrc.sh
+#   예:  scripts/demo_init.sh --ip 192.0.2.10 --subnet 192.0.2.0/24
+#        scripts/demo_init.sh --ip 192.0.2.10 --subnet 192.0.2.0/24 --openstack-rc /root/openrc.sh
 #   (MGR 환경변수가 있으면 --ip 생략 가능)
 #
 # **--openstack-rc 는 콘솔에서(사람이) 돌려라** — RC 를 source 할 때 OpenStack 비밀번호를
@@ -42,7 +42,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 [[ -n "$IP" ]]     || die "--ip <관리 VM IP> 가 필요하다 (또는 MGR 환경변수)"
-[[ -n "$SUBNET" ]] || die "--subnet <소스 대역> 가 필요하다 (예: 192.168.3.0/24)"
+[[ -n "$SUBNET" ]] || die "--subnet <소스 대역> 가 필요하다 (예: 192.0.2.0/24)"
 
 HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 ROOT=$(cd -- "$HERE/.." && pwd -P)
