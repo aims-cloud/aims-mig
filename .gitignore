@@ -57,7 +57,7 @@ api/tofu-prov/OPENSTACK/
 mq/scripts/root_login.sh
 # 수동 시험용 실제 값 — API 키와 사내 OpenStack 자원 id (견본은 config.env.example 로 추적)
 test/token
-test/config.env
+env/config.env
 
 # --------------------------------------------------------------
 # 실행 산출물 · 보관물 — 저장소에 둘 값이 없다

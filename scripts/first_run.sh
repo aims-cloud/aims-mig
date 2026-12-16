@@ -167,6 +167,15 @@ fr_parse_args() {
 fr_next() { printf '         → 다음: %s\n' "$*"; }
 fr_plan() { printf '         (dry-run) %s\n' "$*"; }
 
+# fr_keybox "제목" "값" ["안내"] — 필수 값(토큰·키)을 =테두리+여백으로 띄워 찍는다.
+# 색(ANSI)은 쓰지 않는다: 터미널·로케일마다 깨져 오히려 더 지저분해진다(사용자 지정 2026-12-15).
+FR_RULE='========================================================================'
+fr_keybox() {
+  printf '\n%s\n  %s\n\n      %s\n' "$FR_RULE" "$1" "$2"
+  [[ -n "${3:-}" ]] && printf '\n  %s\n' "$3"
+  printf '%s\n\n' "$FR_RULE"
+}
+
 fr_confirm() {  # fr_confirm "질문" → 0 승인 / EXIT_USAGE 거부·비대화형
   local q="$1" answer=""
   if (( ASSUME_YES )); then
@@ -1017,38 +1026,38 @@ fr_step_bootstrap() {
     return "$EXIT_USAGE"
   fi
 
+  # 발급 출력을 받아서(var 캡처) 원문을 찍은 뒤, 키만 뽑아 =테두리로 다시 띄운다 —
+  # 사진처럼 한 줄에 흘러가 놓치지 않게. 키는 변수에만 있고 디스크에 남기지 않는다.
+  local keynote="→ 복사해 비밀 보관소에 넣어라. 이 스크립트는 저장하지 않는다 · 다시 볼 수 없다."
+  local keytitle="관리자 API 키 (mgt_) — 지금 한 번만 보인다. 반드시 보관하라."
   local py; py=$(fr_host_python) || true
   if [[ -n "$py" ]]; then
     local bootstrap="${ROOT}/mq/new_agent/mq_server/scripts/bootstrap_admin.sh"
     say "호스트 파이썬 환경을 찾았다(${py}) → ${bootstrap} 를 쓴다"
-    say ""
-    say "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"
-    say "!! 관리자 API 키(mgt_...) 원문은 지금 한 번만 출력된다. 반드시 따로 보관한다."
-    say "!! 다시 볼 수 없다. 잃으면 새 이름으로 다시 발급해야 한다."
-    say "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"
-    say ""
     rc=0
-    PYTHON_BIN="$py" "$bootstrap" --skip-migrate --admin-name "$ADMIN_NAME" || rc=$?
+    local out
+    out=$(PYTHON_BIN="$py" "$bootstrap" --skip-migrate --admin-name "$ADMIN_NAME" 2>&1) || rc=$?
+    printf '%s\n' "$out"
     if (( rc )); then
       bad "bootstrap_admin.sh 실패 (종료코드 ${rc})"
       hint "1 = 실행 실패, 2 = 사용법·설정 오류"
       return "$EXIT_VERIFY"
     fi
+    local key; key=$(printf '%s\n' "$out" | grep -oE 'mgt_[A-Za-z0-9_-]{20,}' | head -1 || true)
+    [[ -n "$key" ]] && fr_keybox "$keytitle" "$key" "$keynote"
     ok "bootstrap_admin.sh 완료 (관리자 API 키)"
   else
     say "호스트에 mig_mq_server 파이썬 환경이 없다 → compose 의 mig-mq-cli 로 발급한다 (기본 경로)"
-    say ""
-    say "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"
-    say "!! 아래에 나오는 관리자 API 키(mgt_...) 원문은 지금 한 번만 출력된다."
-    say "!! 화면에서 복사해 비밀 보관소에 넣는다. 이 스크립트는 저장하지 않는다."
-    say "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"
-    say ""
     set +e
-    dc dev run --rm -T mig-mq-cli create-api-key --role admin --name "$ADMIN_NAME" --bootstrap
+    local out
+    out=$(dc dev run --rm -T mig-mq-cli create-api-key --role admin --name "$ADMIN_NAME" --bootstrap 2>&1)
     rc=$?
     set -e
+    printf '%s\n' "$out"
     case "$rc" in
-      0) ok "관리자 API 키 발급 (${ADMIN_NAME}) — 위 mgt_... 를 지금 보관한다" ;;
+      0) local key; key=$(printf '%s\n' "$out" | grep -oE 'mgt_[A-Za-z0-9_-]{20,}' | head -1 || true)
+         [[ -n "$key" ]] && fr_keybox "$keytitle" "$key" "$keynote"
+         ok "관리자 API 키 발급 (${ADMIN_NAME})" ;;
       3) skip "관리자 API 키: 활성 키가 이미 있어 발급하지 않았다 (--bootstrap 의 정상 동작)" ;;
       *) bad "create-api-key 실패 (종료코드 ${rc})"
          hint "docker compose logs mig-mq-api / docker compose run --rm mig-mq-cli create-api-key --help"
